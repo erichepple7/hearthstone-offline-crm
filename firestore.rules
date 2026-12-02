@@ -20,6 +20,25 @@ service cloud.firestore {
       allow write: if isOwner();
     }
 
+    match /website_submissions/{submissionId} {
+      allow create: if request.auth == null
+        && request.resource.data.keys().hasOnly(['first_name','last_name','phone','email','intent','area','address','message','consent','source','imported','created_at'])
+        && request.resource.data.keys().hasAll(['first_name','last_name','phone','email','intent','area','address','message','consent','source','imported','created_at'])
+        && request.resource.data.first_name is string && request.resource.data.first_name.size() > 0 && request.resource.data.first_name.size() <= 80
+        && request.resource.data.last_name is string && request.resource.data.last_name.size() <= 80
+        && request.resource.data.phone is string && request.resource.data.phone.size() >= 7 && request.resource.data.phone.size() <= 40
+        && request.resource.data.email is string && request.resource.data.email.size() >= 5 && request.resource.data.email.size() <= 160
+        && request.resource.data.intent in ['Buying','Selling','Both']
+        && request.resource.data.area in ['Open to options','Destin','Miramar Beach','Sandestin','Santa Rosa Beach','30A','Watersound','Alys Beach','Rosemary Beach']
+        && request.resource.data.address is string && request.resource.data.address.size() <= 300
+        && request.resource.data.message is string && request.resource.data.message.size() <= 4000
+        && request.resource.data.consent == true
+        && request.resource.data.source == 'Website'
+        && request.resource.data.imported == false
+        && request.resource.data.created_at == request.time;
+      allow read, update, delete: if isOwner();
+    }
+
     match /open_house_submissions/{submissionId} {
       allow create: if request.auth == null
         && request.resource.data.keys().hasOnly([
@@ -53,3 +72,4 @@ service cloud.firestore {
     }
   }
 }
+
