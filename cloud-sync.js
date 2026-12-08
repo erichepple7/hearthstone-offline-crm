@@ -2,7 +2,7 @@ const firebaseConfig={apiKey:'AIzaSyDJja4KxdCJ-GZ7lE_krRMoX7dF5RGtSKw',authDomai
 window.crmFirebaseConfig=firebaseConfig;
 const CRM_OWNER_EMAIL='erichepple7@gmail.com';
 const CLOUD_DIRTY_KEY='crm_cloud_pending_changes';
-let cloudUser=null,cloudDocument=null,legacyDocument=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,openHouseImportRunning=false,publicListingPublishRunning=false;
+let cloudUser=null,cloudDocument=null,legacyDocument=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false;
 function publicListingInfoUrl(listingId,address){const url=new URL('https://erichepple7.github.io/hearthstone-offline-crm/open-house.html');url.searchParams.set('listing',String(listingId||''));url.searchParams.set('address',address||'Property');url.searchParams.set('preview','1');return url.href}
 
 function cloudSafe(source){const value=copy(source);value.tables??={};for(const table of ['contact_documents','transaction_documents','listing_documents','task_documents','general_documents'])value.tables[table]=(value.tables[table]||[]).filter(x=>x.cloud_file_id).map(({data,...document})=>document);delete value.device_id;delete value.modified_at;return value}
@@ -31,15 +31,17 @@ async function refreshCloudUi(){
  // Only the notification badge is safe to refresh in place.
  if(typeof refreshNotifications==='function')await refreshNotifications()
 }
-async function receiveCloud(snapshot){if(!cloudDocument)return;const current=await read();if(!snapshot.exists){showSyncState('Uploading CRM…','busy');setTimeout(syncFromServer,0);return}const incoming=snapshot.data(),merged=merge(current,incoming),safeMerged=cloudSafe(merged);applyingCloud=true;try{await write(merged)}finally{applyingCloud=false}if(JSON.stringify(safeMerged)!==JSON.stringify(incoming))setTimeout(syncFromServer,0);showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');await refreshCloudUi()}
+async function receiveCloud(snapshot){if(!cloudDocument)return;if(cloudSyncRunning){cloudSyncQueued=true;return}const pendingAtStart=localStorage.getItem(CLOUD_DIRTY_KEY),current=await read();if(!snapshot.exists){showSyncState('Uploading CRM…','busy');setTimeout(syncFromServer,0);return}const incoming=snapshot.data(),merged=merge(current,incoming),latest=await read(),reconciled=merge(merged,latest),safeMerged=cloudSafe(reconciled),hasPendingChanges=!!localStorage.getItem(CLOUD_DIRTY_KEY)||localStorage.getItem(CLOUD_DIRTY_KEY)!==pendingAtStart||JSON.stringify(safeMerged)!==JSON.stringify(incoming);applyingCloud=true;try{await write(reconciled)}finally{applyingCloud=false}if(hasPendingChanges){showSyncState('Syncing…','busy');setTimeout(syncFromServer,0)}else showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');await refreshCloudUi()}
 async function syncFromServer(){
- if(!cloudDocument||!navigator.onLine||cloudSyncRunning)return false;
+ if(!cloudDocument||!navigator.onLine)return false;
+ if(cloudSyncRunning){cloudSyncQueued=true;return false}
+ const pendingAtStart=localStorage.getItem(CLOUD_DIRTY_KEY);let syncSucceeded=false;
  cloudSyncRunning=true;showSyncState('Checking cloud…','busy');
  try{
   const legacySnapshot=await legacyDocument.get({source:'server'});
   let localState=await read();
   if(legacySnapshot.exists)localState=merge(localState,legacySnapshot.data());
-  const merged=await firebase.firestore().runTransaction(async transaction=>{
+  const serverMerged=await firebase.firestore().runTransaction(async transaction=>{
    const latestSnapshot=await transaction.get(cloudDocument);
    const latest=latestSnapshot.exists?latestSnapshot.data():{tables:{},deleted:{}};
    const reconciled=merge(copy(localState),latest);
@@ -47,14 +49,15 @@ async function syncFromServer(){
    if(!latestSnapshot.exists||JSON.stringify(safeReconciled)!==JSON.stringify(latest))transaction.set(cloudDocument,safeReconciled);
    return reconciled;
   });
+  const latestLocal=await read(),merged=merge(copy(serverMerged),latestLocal),newerLocalWrite=localStorage.getItem(CLOUD_DIRTY_KEY)!==pendingAtStart;
   applyingCloud=true;try{await write(merged)}finally{applyingCloud=false}
-  localStorage.removeItem(CLOUD_DIRTY_KEY);
-  showSyncState('✓ Synced','synced');
+  if(newerLocalWrite){cloudSyncQueued=true;showSyncState('Syncing…','busy')}else{localStorage.removeItem(CLOUD_DIRTY_KEY);showSyncState('✓ Synced','synced')}
   await publishPublicListings(merged);
   await refreshCloudUi();
+  syncSucceeded=true;
   return true;
  }catch(error){console.error(error);showCloudError(error);return false}
- finally{cloudSyncRunning=false}
+ finally{cloudSyncRunning=false;if(cloudSyncQueued&&syncSucceeded){cloudSyncQueued=false;setTimeout(syncFromServer,0)}}
 }
 async function importOpenHouseSubmissions(snapshot){if(openHouseImportRunning||snapshot.empty)return;openHouseImportRunning=true;try{for(const document of snapshot.docs){const lead=document.data(),current=await read(),email=String(lead.email||'').trim().toLowerCase(),phone=String(lead.phone||'').replace(/\D/g,''),existing=(current.tables.contacts||[]).find(c=>(email&&String(c.email||'').trim().toLowerCase()===email)||(phone&&String(c.phone||'').replace(/\D/g,'')===phone));const roles=String(lead.role||'Buyer').split(',').filter(x=>['Buyer','Seller'].includes(x));let contact;if(existing){contact=await localApi(`/contacts/${existing.id}`,{method:'PUT',body:JSON.stringify({...existing,roles:[...new Set([...(existing.roles||[]),...roles])],budget_min:Number(lead.budget_min||existing.budget_min||0),budget_max:Number(lead.budget_max||existing.budget_max||0),bedrooms:Number(lead.bedrooms||existing.bedrooms||0),pool:lead.pool||existing.pool||'',area:lead.area||existing.area||'',subdivision:lead.subdivision||existing.subdivision||'',important_feature:lead.important_feature||existing.important_feature||''})});const after=await read();for(const role of roles){const type=role.toLowerCase();if(!(after.tables.opportunities||[]).some(x=>x.contact_id===contact.id&&x.type===type&&x.status!=='closed'))await localApi('/opportunities',{method:'POST',body:JSON.stringify({contact_id:contact.id,type,stage:'New Lead',title:`${role} opportunity`,value:0,details:{},status:'active'})})}}else{contact=await localApi('/contacts',{method:'POST',body:JSON.stringify({first_name:lead.first_name,last_name:lead.last_name,phone:lead.phone,email:lead.email,preferred_contact:'Text',source:'Open House',roles,budget_min:Number(lead.budget_min||0),budget_max:Number(lead.budget_max||0),bedrooms:Number(lead.bedrooms||0),pool:lead.pool||'',area:lead.area||'',subdivision:lead.subdivision||'',important_feature:lead.important_feature||'',tags:['Open House Sign-in'],notes:[lead.timeframe&&`Timeframe: ${lead.timeframe}`,lead.agent_status&&`Working with agent: ${lead.agent_status}`,lead.preapproved&&`Financing: ${lead.preapproved}`,lead.listing_address&&`Visited: ${lead.listing_address}`].filter(Boolean).join('\n'),apply_plan:true})})}
 if(lead.listing_id)contact=await localApi(`/contacts/${contact.id}`,{method:'PUT',body:JSON.stringify({...contact,source:'Open House',open_house_listing_id:Number(lead.listing_id)})});
