@@ -163,4 +163,115 @@ test('reading the same saved database does not invent a new cloud change',()=>{
  assert.strictEqual(logic.needsCloudWrite(first,second),false);
 });
 
+test('row order is not a cloud change and two devices stop rewriting',()=>{
+ const ada={id:1,first_name:'Ada',last_name:'Lovelace',roles:['Buyer','Seller'],_modified_at:'2026-12-01T00:00:00.000Z'};
+ const grace={id:2,first_name:'Grace',last_name:'Hopper',roles:['Seller','Buyer'],_modified_at:'2026-12-01T00:00:00.000Z'};
+ const lin={id:3,first_name:'Lin',last_name:'Wang',_modified_at:'2026-12-01T00:00:00.000Z'};
+ const taskA=task({id:7,status:'completed',completed_at:'2026-12-08T12:00:00.000Z',_modified_at:'2026-12-08T12:00:00.000Z'});
+ const taskB=task({id:8,title:'Send brochure',contact_id:2});
+ const deviceA=state({tables:{contacts:[ada,grace,lin],tasks:[taskA,taskB]},deleted:{tasks:{4:'2026-12-08T15:00:00.000Z'}}});
+ const deviceB=state({tables:{contacts:[lin,grace,ada],tasks:[taskB,taskA]},deleted:{}});
+ let cloud=null,writes=0,reads=0;
+ const clients={A:clone(deviceA),B:clone(deviceB)};
+ function push(name){
+  reads++;
+  const latest=cloud?clone(cloud):{tables:{},deleted:{}};
+  const reconciled=merge(clone(clients[name]),latest);
+  const payload=logic.cloudPayload(reconciled);
+  if(!cloud||logic.needsCloudWrite(payload,cloud)){cloud=JSON.parse(logic.canonicalSerialize(payload));writes++}
+  reads++;
+  clients[name]=merge(clone(clients[name]),clone(cloud));
+  return logic.needsCloudWrite(logic.cloudPayload(clients[name]),cloud);
+ }
+ let rounds=0;
+ while(rounds<8){
+  const again=push('A')||push('B');
+  rounds++;
+  if(!again)break;
+ }
+ assert.strictEqual(writes,1);
+ assert.ok(rounds<8);
+ assert.deepStrictEqual(clients.A.tables.contacts.map(item=>item.id).sort(),[1,2,3]);
+ assert.deepStrictEqual(clients.B.tables.contacts.map(item=>item.id).sort(),[1,2,3]);
+ assert.strictEqual(clients.A.tables.tasks.find(item=>item.id===7).status,'completed');
+ assert.strictEqual(clients.B.tables.tasks.find(item=>item.id===7).status,'completed');
+ assert.strictEqual(clients.B.deleted.tasks['4'],'2026-12-08T15:00:00.000Z');
+ assert.ok(!clients.B.tables.tasks.some(item=>String(item.id)==='4'));
+ clients.B.tables.contacts.find(item=>item.id===1).first_name='Adel';
+ clients.B.tables.contacts.find(item=>item.id===1)._modified_at='2026-12-08T18:00:00.000Z';
+ const before=writes;
+ push('B');
+ push('A');
+ push('B');
+ push('A');
+ assert.strictEqual(writes,before+1);
+ assert.strictEqual(clients.A.tables.contacts.find(item=>item.id===1).first_name,'Adel');
+ assert.ok(reads<20);
+});
+
+test('a stale open copy still does not revive a deleted task when row order differs',()=>{
+ const deletedAt='2026-12-08T15:00:00.000Z';
+ const local=state({tables:{contacts:[{id:2,first_name:'Grace',_modified_at:'2026-12-01T00:00:00.000Z'},{id:1,first_name:'Ada',_modified_at:'2026-12-01T00:00:00.000Z'}],tasks:[]},deleted:{tasks:{7:deletedAt}}});
+ const remote=state({tables:{contacts:[{id:1,first_name:'Ada',_modified_at:'2026-12-01T00:00:00.000Z'},{id:2,first_name:'Grace',_modified_at:'2026-12-01T00:00:00.000Z'}],tasks:[task({id:7,_modified_at:'2026-12-08T16:00:00.000Z'})]}});
+ const merged=merge(clone(local),clone(remote));
+ assert.deepStrictEqual(merged.tables.tasks,[]);
+ assert.strictEqual(logic.needsCloudWrite(merged,merge(clone(remote),clone(merged))),false);
+});
+
+test('quota errors pause and rejected requests do not retry immediately',()=>{
+ const quota=logic.cloudErrorPolicy({code:'resource-exhausted',message:'Quota exceeded.'},1);
+ assert.strictEqual(quota.kind,'quota');
+ assert.strictEqual(quota.label,'Cloud limit reached — saved here');
+ assert.ok(quota.retryMs>=2*60*1000);
+ assert.strictEqual(quota.stopListeners,true);
+ const later=logic.cloudErrorPolicy({status:429,message:'Resource exhausted'},4);
+ assert.ok(later.retryMs>quota.retryMs);
+ const rejected=logic.cloudErrorPolicy({code:'invalid-argument',status:400,message:'Bad Request'},1);
+ assert.strictEqual(rejected.kind,'rejected');
+ assert.strictEqual(rejected.label,'Cloud rejected sync — saved here');
+ assert.ok(rejected.retryMs>=10*60*1000);
+ assert.strictEqual(rejected.stopListeners,true);
+ const tooBig=logic.cloudErrorPolicy({tooBig:true,message:'The CRM database is too large to save as one cloud document.'},1);
+ assert.strictEqual(tooBig.kind,'rejected');
+ const transient=logic.cloudErrorPolicy({code:'unavailable',message:'offline'},1);
+ assert.strictEqual(transient.kind,'transient');
+ assert.ok(transient.retryMs>=5000);
+});
+
+test('automatic sync attempts trip a circuit breaker before they can drain a day of quota',()=>{
+ let budget={stamps:[]};
+ for(let i=0;i<30;i++)budget=logic.automaticSyncBudget(budget.stamps,1_000_000+i*1000);
+ assert.strictEqual(budget.tripped,false);
+ budget=logic.automaticSyncBudget(budget.stamps,1_000_000+31*1000);
+ assert.strictEqual(budget.tripped,true);
+ const later=logic.automaticSyncBudget(budget.stamps,1_000_000+120*1000);
+ assert.strictEqual(later.tripped,false);
+});
+
+test('firestore use resets with the Pacific quota day and keeps the session',()=>{
+ let usage=logic.addFirestoreUse(null,'reads',4,'2026-12-08');
+ usage=logic.addFirestoreUse(usage,'writes',2,'2026-12-08');
+ assert.strictEqual(usage.reads,4);
+ assert.strictEqual(usage.writes,2);
+ assert.strictEqual(usage.session.reads,4);
+ usage=logic.addFirestoreUse(usage,'reads',1,'2026-12-09');
+ assert.strictEqual(usage.reads,1);
+ assert.strictEqual(usage.writes,0);
+ assert.strictEqual(usage.session.reads,5);
+ assert.strictEqual(usage.session.writes,2);
+});
+
+test('an oversized cloud document is refused before it is written',()=>{
+ const payload={tables:{contacts:[{id:1,notes:'x'.repeat(logic.FIRESTORE_SAFE_BYTES)}]}};
+ assert.strictEqual(logic.cloudPayloadTooLarge(payload),true);
+ assert.strictEqual(logic.cloudPayloadTooLarge({tables:{contacts:[{id:1,notes:'ok'}]}}),false);
+});
+
+test('public listing field order matches when the values match',()=>{
+ const value={id:1,address:'12 Oak',mls:'',public_photo_files:[{key:'1-9',id:'9',filename:'a.jpg',mime_type:'image/jpeg',chunks:2,updated_at:'t'}]};
+ const firestoreOrder={address:'12 Oak',id:1,mls:'',public_photo_files:[{chunks:2,filename:'a.jpg',id:'9',key:'1-9',mime_type:'image/jpeg',updated_at:'t'}]};
+ assert.notStrictEqual(JSON.stringify(value),JSON.stringify(firestoreOrder));
+ assert.strictEqual(logic.canonicalSerialize(value),logic.canonicalSerialize(firestoreOrder));
+});
+
 console.log('all sync tests passed');

@@ -20,13 +20,74 @@
  function canonicalSerialize(value){return JSON.stringify(canonicalize(value))}
  function normalizeCloud(value){return canonicalize(value)}
  const DOCUMENT_TABLES=['contact_documents','transaction_documents','listing_documents','task_documents','general_documents'];
+ function compareRowIds(a,b){
+  const left=String(a?.id??''),right=String(b?.id??'');
+  if(left<right)return -1;
+  if(left>right)return 1;
+  return 0;
+ }
  function cloudPayload(source){
   const value=JSON.parse(JSON.stringify(source||{}));
   value.tables=value.tables||{};
   for(const table of DOCUMENT_TABLES)value.tables[table]=(value.tables[table]||[]).filter(row=>row&&row.cloud_file_id).map(row=>{const {data,...rest}=row;return rest});
+  // Row order is not part of the CRM. Two devices that saved the same
+  // records in a different order must not keep rewriting the cloud copy.
+  for(const table of Object.keys(value.tables)){
+   if(Array.isArray(value.tables[table]))value.tables[table]=value.tables[table].slice().sort(compareRowIds);
+  }
   delete value.device_id;
   delete value.modified_at;
   return value;
+ }
+ const FIRESTORE_SAFE_BYTES=1000000;
+ function utf8Length(value){
+  const text=typeof value==='string'?value:JSON.stringify(value??null);
+  if(typeof TextEncoder!=='undefined')return new TextEncoder().encode(text).length;
+  return text.length;
+ }
+ function cloudPayloadTooLarge(payload){return utf8Length(payload)>FIRESTORE_SAFE_BYTES}
+ function firestoreQuotaDay(date=new Date()){
+  try{return new Intl.DateTimeFormat('en-CA',{timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'}).format(date)}
+  catch{return date.toISOString().slice(0,10)}
+ }
+ function addFirestoreUse(usage,kind,count,day){
+  const next={
+   day:usage?.day,
+   reads:Number(usage?.reads||0),
+   writes:Number(usage?.writes||0),
+   deletes:Number(usage?.deletes||0),
+   session:{
+    reads:Number(usage?.session?.reads||0),
+    writes:Number(usage?.session?.writes||0),
+    deletes:Number(usage?.session?.deletes||0)
+   }
+  };
+  if(next.day!==day){next.day=day;next.reads=0;next.writes=0;next.deletes=0}
+  if(kind==='reads'||kind==='writes'||kind==='deletes'){
+   next[kind]+=count;
+   next.session[kind]+=count;
+  }
+  return next;
+ }
+ const QUOTA_BACKOFF_MS=[2*60*1000,5*60*1000,15*60*1000,30*60*1000,60*60*1000];
+ const REJECTED_BACKOFF_MS=[10*60*1000,30*60*1000,60*60*1000];
+ function cloudErrorPolicy(error,attempt=1){
+  const code=String(error?.code||'').toLowerCase();
+  const message=String(error?.message||'');
+  const status=Number(error?.status||error?.httpStatus||0);
+  const nth=Math.max(1,Number(attempt)||1);
+  const quota=code==='resource-exhausted'||status===429||/quota exceeded|resource exhausted/i.test(message);
+  const tooBig=Boolean(error?.tooBig)||/maximum size|too large|longer than 1048576|exceeds the maximum/i.test(message);
+  const rejected=tooBig||code==='invalid-argument'||code==='failed-precondition'||status===400||/bad request/i.test(message);
+  if(quota)return {action:'pause',kind:'quota',retryMs:QUOTA_BACKOFF_MS[Math.min(nth-1,QUOTA_BACKOFF_MS.length-1)],label:'Cloud limit reached — saved here',stopListeners:true};
+  if(rejected)return {action:'pause',kind:'rejected',retryMs:REJECTED_BACKOFF_MS[Math.min(nth-1,REJECTED_BACKOFF_MS.length-1)],label:'Cloud rejected sync — saved here',stopListeners:true};
+  const retryMs=Math.min(5*60*1000,5000*2**Math.min(nth-1,6));
+  return {action:'pause',kind:'transient',retryMs,label:'Sync error — saved here',stopListeners:code==='unavailable'||code==='deadline-exceeded'||code==='aborted'};
+ }
+ function automaticSyncBudget(stamps,now,{windowMs=60000,max=30}={}){
+  const recent=(stamps||[]).filter(stamp=>now-stamp<windowMs);
+  recent.push(now);
+  return {stamps:recent,tripped:recent.length>max};
  }
  function needsCloudWrite(localState,remoteState){
   return canonicalSerialize(cloudPayload(localState))!==canonicalSerialize(cloudPayload(remoteState||{}));
@@ -141,7 +202,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,FIRESTORE_SAFE_BYTES};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);
