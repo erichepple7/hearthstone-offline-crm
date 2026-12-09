@@ -1,10 +1,7 @@
 // Transaction party improvements: complete buyer choices, first-name sorting, and co-buyers.
 const openFormBeforeTransactionBuyerEnhancements=openForm;
 openForm=async(table,defaults={},editId=null)=>{
-  if(table==='transactions'){
-    await api('/contacts/reconcile-pipelines',{method:'POST',body:'{}'});
-    await load('contacts','opportunities');
-  }
+  if(table==='transactions')await load('contacts','opportunities');
   return openFormBeforeTransactionBuyerEnhancements(table,defaults,editId)
 };
 

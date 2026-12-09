@@ -76,7 +76,7 @@ function syncButton(){let button=document.querySelector('#cloudSyncBtn');if(!but
 const syncEvents=[];
 let debugOpen=new URLSearchParams(location.search).get('syncdebug')==='1';
 function syncMachineState(){const label=document.querySelector('#cloudSyncBtn')?.textContent||'';if(syncBlocked())return `paused:${syncBlockKind||'sync'}`;if(cloudSyncRunning)return `running:${label||'sync'}`;if(usingManifestPoll)return manifestAgrees?'polling:synced':'polling';if(manifestAgrees)return 'synced';if(localStorage.getItem(CLOUD_DIRTY_KEY))return 'dirty';return label||'idle'}
-function logSync(type,detail){syncEvents.push({t:new Date().toISOString(),state:syncMachineState(),type,detail:detail||{}});if(syncEvents.length>100)syncEvents.shift();if(debugOpen)renderSyncDebug()}
+function logSync(type,detail){if(type==='hashes'&&detail&&Array.isArray(detail.parts))detail={...detail,matches:detail.parts.every(row=>row&&row.same===true)};syncEvents.push({t:new Date().toISOString(),state:syncMachineState(),type,detail:detail||{}});if(syncEvents.length>100)syncEvents.shift();if(debugOpen)renderSyncDebug()}
 function traceRead(path,why,extra){logSync('read',{path:path||'',why:why||'',fromCache:!!extra?.fromCache,hasPendingWrites:!!extra?.hasPendingWrites,counted:extra?.counted!==false})}
 function syncLogText(){return syncEvents.map(entry=>`${entry.t}  ${entry.state}  ${entry.type}  ${typeof entry.detail==='string'?entry.detail:JSON.stringify(entry.detail)}`).join('\n')}
 function renderSyncDebug(){if(!document.body||typeof document.body.appendChild!=='function')return;let panel=document.getElementById('syncDebugPanel');if(!debugOpen){panel?.remove();return}if(!panel){panel=document.createElement('section');panel.id='syncDebugPanel';panel.setAttribute('role','dialog');panel.setAttribute('aria-label','Sync diagnostic');panel.style.cssText='position:fixed;z-index:80;right:12px;bottom:12px;width:min(560px,calc(100vw - 24px));max-height:min(70vh,640px);overflow:auto;background:#fffdf9;color:#1c1915;border:1px solid #d9d0c5;border-radius:12px;padding:12px;box-shadow:0 12px 40px rgba(0,0,0,.18);font:12px/1.45 ui-monospace,SFMono-Regular,monospace';document.body.appendChild(panel)}const hashes=[...syncEvents].reverse().find(entry=>entry.type==='hashes');const differ=(hashes?.detail?.parts||[]).filter(row=>!row.same);panel.textContent='';const title=document.createElement('strong');title.textContent=`Sync diagnostic · ${syncMachineState()} · ${usageSentence()}`;panel.appendChild(title);const differLine=document.createElement('div');differLine.style.margin='8px 0';differLine.textContent=differ.length?`Parts that differ: ${differ.map(row=>`${row.id} local ${row.local||'—'} / cloud ${row.cloud||'—'}`).join('; ')}`:(hashes?'Manifest hashes match this device.':'No manifest comparison yet.');panel.appendChild(differLine);const actions=document.createElement('div');actions.style.margin='0 0 8px';const copyButton=document.createElement('button');copyButton.type='button';copyButton.textContent='Copy log';copyButton.style.marginRight='8px';const syncNow=document.createElement('button');syncNow.type='button';syncNow.textContent='Sync now';syncNow.style.marginRight='8px';syncNow.onclick=()=>syncFromServer('manual');const closeButton=document.createElement('button');closeButton.type='button';closeButton.textContent='Close';closeButton.onclick=()=>{debugOpen=false;renderSyncDebug()};actions.append(copyButton,syncNow,closeButton);panel.appendChild(actions);const box=document.createElement('textarea');box.readOnly=true;box.value=syncLogText()||'No sync events yet.';box.style.cssText='width:100%;height:280px;font:inherit;white-space:pre';copyButton.onclick=()=>{box.value=syncLogText()||'No sync events yet.';box.focus();box.select()};panel.appendChild(box);box.value=syncLogText()||'No sync events yet.'}
@@ -172,8 +172,8 @@ async function runSyncBody(epoch){
  const seenCanonical=crmSyncLogic.canonicalSerialize(freshHashes);
  if(lastSeenManifest&&seenCanonical!==lastSeenManifest)idleReadLog=[];
  lastSeenManifest=seenCanonical;
- const hashDiff=crmSyncLogic.manifestChunkDiff(localState,freshHashes);
- logSync('hashes',{matches:hashDiff.matches,parts:hashDiff.rows});
+ const hashDiff=crmSyncLogic.hashReport(localState,freshHashes);
+ logSync('hashes',hashDiff);
  const localPieces=crmSyncLogic.splitCloudState(cloudSafe(localState));
  rememberLocalPieces(freshHashes,localPieces);
  if(hashDiff.matches){lastPushedHash=seenCanonical;remoteHashes={...freshHashes};localStorage.removeItem(CLOUD_DIRTY_KEY);rememberAgreement();return true}
@@ -197,12 +197,13 @@ async function runSyncBody(epoch){
  for(const piece of pieces)if(!remoteChunkBodies.has(piece.id))await loadChunkBody(piece.id);
  if(syncBlocked()){cloudSyncQueued=false;return false}
  const bodiesMatch=pieces.length>0&&pieces.every(piece=>{const stored=remoteChunkBodies.get(piece.id);return stored!=null&&crmSyncLogic.shortHash(stored)===piece.hash})&&Object.keys(freshHashes).every(id=>{const stored=remoteChunkBodies.get(id);return stored!=null&&crmSyncLogic.shortHash(stored)===ourHashes[id]});
- if(manifestSnap.exists&&bodiesMatch&&(!contentMatches||manifestVersion!==HASH_VERSION)){
+ const upgradedReport=crmSyncLogic.hashReport(reconciled,ourHashes);
+ if(manifestSnap.exists&&bodiesMatch&&upgradedReport.matches&&(!contentMatches||manifestVersion!==HASH_VERSION)){
   await cloudDocument.set({format:3,hashVersion:HASH_VERSION,chunks:ourHashes,content:contentHash});
   noteUse('writes',1,'manifest hash upgrade');
   rememberPieces(pieces,ourHashes);
   localStorage.removeItem(CLOUD_DIRTY_KEY);
-  logSync('hashes',{matches:true,upgraded:true,parts:crmSyncLogic.manifestChunkDiff(localState,ourHashes).rows});
+  logSync('hashes',{upgraded:true,...upgradedReport});
   rememberAgreement();
   return true;
  }
@@ -269,8 +270,10 @@ async function runSyncBody(epoch){
  if(foldedLegacy)localStorage.setItem(LEGACY_IMPORT_KEY,new Date().toISOString());
  if(foldedV2)localStorage.setItem(V2_IMPORT_KEY,new Date().toISOString());
  const settledHashes=wroteCloud?ourHashes:freshHashes;
- logSync('hashes',{matches:true,wrote:wroteCloud,parts:crmSyncLogic.manifestChunkDiff(outcome.merged,settledHashes).rows});
- cloudSyncQueued=Boolean(outcome.followUp&&localStorage.getItem(CLOUD_DIRTY_KEY));
+ const settledReport=crmSyncLogic.hashReport(outcome.merged,settledHashes);
+ logSync('hashes',{wrote:wroteCloud,...settledReport});
+ if(!settledReport.matches){manifestAgrees=false;if(!localStorage.getItem(CLOUD_DIRTY_KEY))localStorage.setItem(CLOUD_DIRTY_KEY,new Date().toISOString());cloudSyncQueued=true}
+ else cloudSyncQueued=Boolean(outcome.followUp&&localStorage.getItem(CLOUD_DIRTY_KEY));
  if(!cloudSyncQueued){localStorage.removeItem(CLOUD_DIRTY_KEY);pauseAttempts={quota:0,rejected:0,transient:0,loop:0};lastPushedHash=crmSyncLogic.canonicalSerialize(settledHashes);remoteHashes={...settledHashes};rememberAgreement();console.info(`[crm-sync] ${usageSentence()}`)}
  if(!syncBlocked()&&(wroteCloud||publicPublishPending||!localStorage.getItem(PUBLIC_PUBLISH_KEY)))await publishPublicListings(outcome.merged);
  await refreshCloudUi();
