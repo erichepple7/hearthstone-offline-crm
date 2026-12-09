@@ -216,8 +216,6 @@ async function syncFromServer(source){
   pauseForCloudError(error);
   return false;
  }finally{
-  // A listener-driven sync must keep the chain count. Resetting it here let a
-  // snapshot that still looked dirty start a fresh loop after every write.
   if(syncStillCurrent(epoch)){clearTimeout(timer);cloudSyncRunning=false;if(syncBlocked())cloudSyncQueued=false;else if(cloudSyncQueued)queueAnotherSync()}
  }
 }
