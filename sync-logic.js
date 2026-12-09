@@ -233,6 +233,25 @@
   const rows=Object.keys({...local,...cloud}).sort().map(id=>({id,local:local[id]||'',cloud:cloud[id]||'',same:Boolean(local[id]&&local[id]===cloud[id])}));
   return {rows,matches:rows.every(row=>row.same)};
  }
+ // matches is not a separate opinion. It is true only when every part is same.
+ function hashReport(state,manifestHashes){
+  const diff=manifestChunkDiff(state,manifestHashes);
+  return {matches:diff.rows.every(row=>row.same),parts:diff.rows};
+ }
+ function laterLastContact(left,right){
+  const a=Date.parse(left||''),b=Date.parse(right||'');
+  const aOk=Number.isFinite(a),bOk=Number.isFinite(b);
+  if(aOk&&bOk)return a>=b?left:right;
+  if(aOk)return left;
+  if(bOk)return right;
+  return left||right||'';
+ }
+ function keepLaterLastContact(chosen,other){
+  if(!chosen||!other)return chosen;
+  const last=laterLastContact(chosen.last_contact,other.last_contact);
+  if(!last||String(last)===String(chosen.last_contact||''))return chosen;
+  return {...chosen,last_contact:last};
+ }
  function needsCloudWrite(localState,remoteState){
   return shortHash(cloudPayload(localState))!==shortHash(cloudPayload(remoteState||{}));
  }
@@ -339,7 +358,8 @@
       continue;
      }
     }
-    if(!old||b>=a)map.set(String(row.id),old?.data&&!row.data?{...row,data:old.data}:row);
+    if(!old||b>=a){let chosen=old?.data&&!row.data?{...row,data:old.data}:row;if(table==='contacts')chosen=keepLaterLastContact(chosen,old);map.set(String(row.id),chosen);continue}
+    if(table==='contacts'){const chosen=keepLaterLastContact(old,row);if(chosen!==old)map.set(String(row.id),chosen)}
    }
    const deleted=mergeStampMaps(current.deleted[table],incoming.deleted?.[table]);
    if(Object.keys(deleted).length||current.deleted[table]||incoming.deleted?.[table])current.deleted[table]=deleted;
@@ -347,7 +367,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);

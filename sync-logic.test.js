@@ -263,6 +263,26 @@ test('stored fields survive the cloud payload and a newer updated_at wins',()=>{
  assert.strictEqual(merged.tables.contacts[0].last_contact,'2026-12-06');
  assert.strictEqual(merged.tables.contacts[0].notes,'Called');
  assert.strictEqual(merged.tables.contacts[0].updated_at,'2026-12-08T00:00:00.000Z');
+ const seededLocal=state({tables:{contacts:[{id:9,first_name:'Matt',notes:'Local note',last_contact:'2026-12-06T15:00:00.000Z',updated_at:'2026-12-01T00:00:00.000Z',_modified_at:'2026-12-01T00:00:00.000Z'}]}});
+ const cloudRow=state({tables:{contacts:[{id:9,first_name:'Matt',notes:'Cloud note',last_contact:'2026-12-01T00:00:00.000Z',updated_at:'2026-12-08T00:00:00.000Z',_modified_at:'2026-12-08T00:00:00.000Z'}]}});
+ const kept=merge(clone(seededLocal),logic.assembleCloudState(logic.splitCloudState(logic.cloudPayload(cloudRow))));
+ assert.strictEqual(kept.tables.contacts[0].notes,'Cloud note');
+ assert.strictEqual(kept.tables.contacts[0].last_contact,'2026-12-06T15:00:00.000Z');
+ assert.strictEqual(kept.tables.contacts[0].updated_at,'2026-12-08T00:00:00.000Z');
+});
+
+test('a hash report matches only when every part is the same',()=>{
+ const local=state({tables:{contacts:[{id:1,first_name:'Ada',last_contact:'2026-12-06'}],tasks:[task({id:7,title:'Call'})]}});
+ const hashes=Object.fromEntries(logic.splitCloudState(logic.cloudPayload(local)).map(piece=>[piece.id,piece.hash]));
+ const same=logic.hashReport(local,hashes);
+ assert.strictEqual(same.matches,true);
+ assert.strictEqual(same.matches,same.parts.every(row=>row.same));
+ const contacts=same.parts.find(row=>row.id.startsWith('t_contacts'));
+ hashes[contacts.id]='5263a16b250af063b7de716d';
+ const differ=logic.hashReport(local,hashes);
+ assert.strictEqual(differ.matches,false);
+ assert.strictEqual(differ.matches,differ.parts.every(row=>row.same));
+ assert.ok(differ.parts.some(row=>row.id.startsWith('t_contacts')&&row.same===false&&row.cloud==='5263a16b250af063b7de716d'));
 });
 
 test('manifest chunk hashes match the payload that was stored and show a field that differs',()=>{
