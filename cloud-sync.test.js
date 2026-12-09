@@ -223,5 +223,28 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   assert.strictEqual(again.tables.contacts.find(item=>item.id===contact.id).updated_at,'2026-12-06T15:00:00.000Z');
   assert.strictEqual(again.tables.tasks.find(item=>item.id===21).listing_address,'18 Pine Street');
  });
+ await test('an old manifest hash is rewritten once and does not keep checking',async()=>{
+  const harness=seededCrm();
+  const manifest=harness.docs.get(harness.manifestPath);
+  const pieces=logic.splitCloudState(logic.cloudPayload(harness.disk.value));
+  const contacts=pieces.find(piece=>String(piece.id).startsWith('t_contacts'));
+  assert.ok(contacts);
+  manifest.chunks[contacts.id]=logic.legacyShortHash(contacts.body);
+  delete manifest.hashVersion;
+  harness.docs.set(harness.manifestPath,manifest);
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await harness.settle();
+  for(let i=0;i<10;i++)harness.deliver();
+  await harness.advance(5*60*1000);
+  for(let i=0;i<10;i++)harness.deliver();
+  await harness.settle();
+  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.strictEqual(harness.context.crmSyncBlocked(),false);
+  assert.ok(harness.counts.writes<=1,`writes ${harness.counts.writes}`);
+  assert.ok(harness.counts.reads<=3,`reads ${harness.counts.reads}`);
+  const saved=harness.docs.get(harness.manifestPath);
+  assert.strictEqual(saved.hashVersion,2);
+  assert.strictEqual(saved.chunks[contacts.id],logic.shortHash(contacts.body));
+ });
  console.log('all cloud sync tests passed');
 })().catch(error=>{console.error(error);process.exit(1)});
