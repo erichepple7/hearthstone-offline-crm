@@ -190,6 +190,16 @@
   recent.push({hash,at:now});
   return {entries:recent,tripped:recent.filter(item=>item.hash===hash).length>max};
  }
+ function listenRetryDelay(attempt,{baseMs=2000,capMs=60000}={}){
+  const nth=Math.max(1,Number(attempt)||1);
+  return Math.min(capMs,baseMs*2**Math.min(nth-1,8));
+ }
+ function idleReadBudget(entries,count,now,{windowMs=10*60*1000,max=300}={}){
+  const recent=(entries||[]).filter(item=>item&&now-item.at<windowMs);
+  recent.push({at:now,count:Number(count)||0});
+  const total=recent.reduce((sum,item)=>sum+item.count,0);
+  return {entries:recent,total,tripped:total>max};
+ }
  function needsCloudWrite(localState,remoteState){
   return canonicalSerialize(cloudPayload(localState))!==canonicalSerialize(cloudPayload(remoteState||{}));
  }
@@ -303,7 +313,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);

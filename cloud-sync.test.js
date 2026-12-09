@@ -7,29 +7,39 @@ function canonicalTransactionStatus(value){const status=String(value||'Under Con
 function blank(){return {version:1,tables:Object.fromEntries(tableNames.map(name=>[name,[]])),deleted:{}}}
 function eventTarget(){const handlers=new Map();return {addEventListener(type,fn){const list=handlers.get(type)||[];list.push(fn);handlers.set(type,list)},dispatchEvent(event){(handlers.get(event.type)||[]).forEach(fn=>fn(event))}}}
 
-function boot(diskState){
+function boot(diskState,options={}){
  const docs=new Map();
  const manifestPath='users/owner/crm/manifest-v3';
  const button={textContent:'',dataset:{},title:'',onclick:null,disabled:false};
  const store={crm_legacy_folded_v1:'1',crm_main_v2_folded_v1:'1',crm_last_cloud_backup:'2026-12-09',crm_public_publish_v2:'{}'};
- const counts={reads:0,writes:0};
+ const counts={reads:0,writes:0,partReads:0};
+ let now=Date.now();
+ const timers=[];
+ const intervals=new Map();
+ let timerSeq=0;
+ function arm(id,at,fn){timers.push({id,at,fn})}
+ function clearTimer(id){if(id==null)return;const interval=intervals.get(id);if(interval)interval.cancelled=true;for(const timer of timers)if(timer.id===id)timer.fn=null}
+ function flushTimers(){for(let guard=0;guard<1000;guard++){const due=timers.filter(timer=>timer.fn&&timer.at<=now).sort((a,b)=>a.at-b.at||a.id-b.id);if(!due.length)return;const next=due[0],fn=next.fn;next.fn=null;fn()}throw new Error('timer flush did not settle')}
+ class Clock extends Date{constructor(...args){super(...(args.length?args:[now]))}static now(){return now}}
  let listener=null,listenError=null;
  const clone=value=>JSON.parse(JSON.stringify(value));
  function manifest(){return docs.get(manifestPath)}
  function snapshot(meta){if(meta?.missing)return {exists:false,data:()=>undefined,metadata:{fromCache:false,hasPendingWrites:false}};const data=manifest();return {exists:data!=null,data:()=>data&&clone(data),metadata:{fromCache:!!meta?.fromCache,hasPendingWrites:!!meta?.hasPendingWrites}}}
  function deliver(meta){if(listener)listener(snapshot(meta))}
  function remember(path,value){counts.writes++;docs.set(path,clone(value));if(path===manifestPath){deliver({hasPendingWrites:true});queueMicrotask(()=>deliver())}}
+ function noteGet(path){counts.reads++;if(String(path).includes('/crm/part-'))counts.partReads++}
  const firebase={
   initializeApp(){},
   firestore(){return {
-   doc(path){return {path,get:async()=>{counts.reads++;await Promise.resolve();return {exists:docs.has(path),data:()=>docs.get(path)&&clone(docs.get(path))}},set:async value=>remember(path,value),delete:async()=>{docs.delete(path)},onSnapshot(fn,onError){listener=fn;listenError=onError;queueMicrotask(()=>deliver({fromCache:true}));queueMicrotask(()=>deliver({hasPendingWrites:true}));queueMicrotask(()=>deliver());return ()=>{if(listener===fn)listener=null}}}},
+   settings(){},
+   doc(path){return {path,get:async()=>{noteGet(path);await Promise.resolve();return {exists:docs.has(path),data:()=>docs.get(path)&&clone(docs.get(path))}},set:async value=>remember(path,value),delete:async()=>{docs.delete(path)},onSnapshot(fn,onError){listener=fn;listenError=onError;const detach=()=>{if(listener===fn)listener=null};if(options.failListens){queueMicrotask(()=>{if(listener===fn)onError(Object.assign(new Error('net::ERR_PROXY_CONNECTION_FAILED'),{code:'unavailable'}))});return detach}queueMicrotask(()=>deliver({fromCache:true}));queueMicrotask(()=>deliver({hasPendingWrites:true}));queueMicrotask(()=>deliver());return detach}}},
    collection(){return {doc(){return {get:async()=>({exists:false,data:()=>null}),set:async()=>{},delete:async()=>{}}},where(){return {onSnapshot(){return ()=>{}}}}}},
-   runTransaction(fn){const tx={get:async ref=>{counts.reads++;await Promise.resolve();return {exists:docs.has(ref.path),data:()=>docs.get(ref.path)&&clone(docs.get(ref.path))}},set(ref,value){remember(ref.path,value)},delete(ref){docs.delete(ref.path)}};return Promise.resolve(fn(tx))}
+   runTransaction(fn){const tx={get:async ref=>{noteGet(ref.path);await Promise.resolve();return {exists:docs.has(ref.path),data:()=>docs.get(ref.path)&&clone(docs.get(ref.path))}},set(ref,value){remember(ref.path,value)},delete(ref){docs.delete(ref.path)}};return Promise.resolve(fn(tx))}
   }},
   auth(){return {setPersistence:async()=>{},signOut:async()=>{},onAuthStateChanged(){},GoogleAuthProvider:class{setCustomParameters(){}}}}
  };
  const windowTarget=eventTarget();
- const context={console,URL,URLSearchParams,crypto,TextEncoder,Intl,structuredClone,setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){},queueMicrotask,addEventListener:windowTarget.addEventListener,dispatchEvent:windowTarget.dispatchEvent,localStorage:{getItem:key=>store[key]??null,setItem(key,value){store[key]=String(value)},removeItem(key){delete store[key]}},location:{search:'',protocol:'http:',hostname:'localhost',href:'http://localhost/'},document:{addEventListener(){},querySelector(){return button},createElement(){return button},dispatchEvent(){}},navigator:{onLine:true},CustomEvent:class CustomEvent{constructor(type){this.type=type}},firebase,crmSyncLogic:logic};
+ const context={console,URL,URLSearchParams,crypto,TextEncoder,Intl,structuredClone,Date:Clock,setTimeout(fn,ms){const id=++timerSeq;arm(id,now+Number(ms||0),fn);return id},clearTimeout:clearTimer,setInterval(fn,ms){const id=++timerSeq,record={cancelled:false};intervals.set(id,record);const schedule=()=>{if(record.cancelled)return;arm(id,now+Number(ms||0),()=>{if(record.cancelled)return;fn();schedule()})};schedule();return id},clearInterval:clearTimer,queueMicrotask,addEventListener:windowTarget.addEventListener,dispatchEvent:windowTarget.dispatchEvent,localStorage:{getItem:key=>store[key]??null,setItem(key,value){store[key]=String(value)},removeItem(key){delete store[key]}},location:{search:'',protocol:'http:',hostname:'localhost',href:'http://localhost/'},document:{addEventListener(){},querySelector(){return button},createElement(){return button},dispatchEvent(){}},navigator:{onLine:true},CustomEvent:class CustomEvent{constructor(type){this.type=type}},firebase,crmSyncLogic:logic};
  context.window=context;context.globalThis=context;
  const disk={value:clone(diskState)};
  vm.createContext(context);
@@ -38,15 +48,17 @@ function boot(diskState){
  context.write=async value=>{disk.value=clone(value);return value};
  context.localDateKey=()=>'2026-12-09';
  vm.runInContext(fs.readFileSync('./cloud-sync.js','utf8'),context,{filename:'cloud-sync.js'});
- return {context,docs,manifestPath,counts,button,disk,deliver,drop(){if(listenError)listenError(Object.assign(new Error('ERR_HTTP2_PING_FAILED'),{code:'unavailable'}))},replay(){deliver();deliver({fromCache:true});deliver({hasPendingWrites:true});deliver({missing:true})}};
+ async function settle(){let last=-1;for(let i=0;i<40;i++){flushTimers();for(let j=0;j<8;j++)await Promise.resolve();if(counts.reads===last&&timers.every(timer=>!timer.fn||timer.at>now))return;last=counts.reads}}
+ async function advance(ms){const end=now+ms;while(now<end){const pending=timers.filter(timer=>timer.fn&&timer.at>now).sort((a,b)=>a.at-b.at);now=pending.length?Math.min(pending[0].at,end):end;await settle();if(!pending.length)break}now=end;await settle()}
+ return {context,docs,manifestPath,counts,button,disk,deliver,settle,advance,drop(){if(listenError)listenError(Object.assign(new Error('ERR_HTTP2_PING_FAILED'),{code:'unavailable'}))},replay(){deliver();deliver({fromCache:true});deliver({hasPendingWrites:true});deliver({missing:true})}};
 }
 
-function seededCrm(){
+function seededCrm(options){
  const state=blank();
  for(let id=1;id<=40;id++)state.tables.contacts.push({id,first_name:'Client'+id,notes:'n'.repeat(80),roles:['Buyer'],source:'Referral',created_at:'2026-01-01T00:00:00.000Z',_modified_at:'2026-01-01T00:00:00.000Z'});
  state.tables.tasks.push({id:7,title:'Call client',contact_id:1,status:'completed',completed_at:'2026-12-08T12:00:00.000Z',_modified_at:'2026-12-08T12:00:00.000Z',created_at:'2026-12-01T00:00:00.000Z',due_at:'2026-12-08T09:00'});
  state.deleted={tasks:{4:'2026-12-08T15:00:00.000Z'}};
- const harness=boot(state);
+ const harness=boot(state,options);
  const seeded=harness.context.seed(JSON.parse(JSON.stringify(state)));
  harness.disk.value=JSON.parse(JSON.stringify(seeded));
  const payload=logic.cloudPayload(seeded);
@@ -56,7 +68,7 @@ function seededCrm(){
  return harness;
 }
 function wait(ms){return new Promise(resolve=>setTimeout(resolve,ms))}
-async function untilSettled(harness){for(let i=0;i<50;i++){await wait(40);if(!harness.context.crmSyncBlocked()&&harness.button.textContent==='✓ Synced')return}return}
+async function untilSettled(harness){for(let i=0;i<50;i++){await harness.settle();if(!harness.context.crmSyncBlocked()&&harness.button.textContent==='✓ Synced')return;await wait(10)}return}
 
 async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){console.error('FAIL',name);throw error}}
 
@@ -84,16 +96,44 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   const saved=harness.counts.writes;
   assert.ok(saved>0&&saved<8,`expected one small save, got ${saved} writes`);
   assert.strictEqual(harness.button.textContent,'✓ Synced');
-  for(let i=0;i<10;i++){harness.replay();await wait(10)}
+  for(let i=0;i<10;i++){harness.replay();await harness.settle()}
   harness.drop();
-  await wait(1800);
+  await harness.advance(2500);
   for(let i=0;i<10;i++)harness.replay();
-  await wait(200);
+  await harness.settle();
   assert.strictEqual(harness.counts.writes,saved);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
   assert.strictEqual(harness.button.textContent,'✓ Synced');
   assert.ok(JSON.stringify([...harness.docs.values()]).includes('changed on this device'));
   assert.strictEqual(harness.disk.value.deleted.tasks['4'],'2026-12-08T15:00:00.000Z');
+ });
+
+ await test('repeated proxy Listen failures end on Synced with bounded idle reads and no writes',async()=>{
+  const harness=seededCrm({failListens:true});
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await harness.settle();
+  assert.strictEqual(harness.counts.partReads,0);
+  assert.strictEqual(harness.counts.writes,0);
+  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.strictEqual(harness.button.disabled,false);
+  await harness.advance(5*60*1000);
+  assert.ok(harness.counts.reads>=3&&harness.counts.reads<20,`idle reads ${harness.counts.reads}`);
+  assert.strictEqual(harness.counts.partReads,0);
+  assert.strictEqual(harness.counts.writes,0);
+  assert.strictEqual(harness.context.crmSyncBlocked(),false);
+  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.strictEqual(harness.button.disabled,false);
+ });
+
+ await test('unchanged cloud reads pause before they can drain the daily limit',async()=>{
+  const harness=seededCrm();
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await harness.settle();
+  for(let i=0;i<310;i++)harness.context.crmNoteFirestoreUse('reads',1);
+  assert.strictEqual(harness.context.crmSyncBlocked(),true);
+  assert.match(harness.button.title,/Cloud reads were repeating without any new changes/);
+  assert.strictEqual(harness.counts.writes,0);
+  assert.strictEqual(harness.button.textContent,'Sync paused — saved here');
  });
  console.log('all cloud sync tests passed');
 })().catch(error=>{console.error(error);process.exit(1)});

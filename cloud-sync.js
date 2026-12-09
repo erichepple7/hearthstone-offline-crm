@@ -4,6 +4,8 @@ const CRM_OWNER_EMAIL='erichepple7@gmail.com';
 const CLOUD_DIRTY_KEY='crm_cloud_pending_changes',LEGACY_IMPORT_KEY='crm_legacy_folded_v1',V2_IMPORT_KEY='crm_main_v2_folded_v1',PUBLIC_PUBLISH_KEY='crm_public_publish_v2',USAGE_KEY='crm_firestore_usage_day';
 let cloudUser=null,cloudDocument=null,legacyDocument=null,v2Document=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false,publicPublishPending=false,syncEpoch=0,lastServerSnapshotAt=0;
 let syncBlockedUntil=0,syncBlockKind='',syncBlockLabel='',syncRetryTimer=null,pauseAttempts={quota:0,rejected:0,transient:0,loop:0},lastPushedHash='',lastSeenManifest='',lastManualAttemptAt=0,remoteChunkBodies=new Map(),remoteHashes={},contentWriteLog=[];
+let listenFailures=0,listenRetryTimer=null,listenHealthyTimer=null,manifestPollTimer=null,usingManifestPoll=false,manifestAgrees=false,idleReadLog=[];
+const MANIFEST_POLL_MS=120000;
 let firestoreUsage={day:'',reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}};
 function publicListingInfoUrl(listingId,address){const url=new URL('https://erichepple7.github.io/hearthstone-offline-crm/open-house.html');url.searchParams.set('listing',String(listingId||''));url.searchParams.set('address',address||'Property');url.searchParams.set('preview','1');return url.href}
 
@@ -14,22 +16,46 @@ function listingPublicFiles(value){return [...(value?.public_photo_files||[]),va
 const publicFileRef=(key,index)=>firebase.firestore().doc(`public_listing_files/${key}-${index}`);
 function usageSentence(){const session=firestoreUsage.session||{reads:0,writes:0};return `Session ${session.reads} reads, ${session.writes} writes. Today ${firestoreUsage.reads||0} reads, ${firestoreUsage.writes||0} writes.`}
 function loadUsage(){try{const saved=JSON.parse(localStorage.getItem(USAGE_KEY)||'null'),day=crmSyncLogic.firestoreQuotaDay();firestoreUsage=saved?.day===day?{day,reads:Number(saved.reads||0),writes:Number(saved.writes||0),deletes:Number(saved.deletes||0),session:{reads:0,writes:0,deletes:0}}:{day,reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}}}catch{firestoreUsage={day:crmSyncLogic.firestoreQuotaDay(),reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}}}window.crmFirestoreUsage=firestoreUsage}
-function noteUse(kind,count=1,reason=''){if(!count)return;firestoreUsage=crmSyncLogic.addFirestoreUse(firestoreUsage,kind,count,crmSyncLogic.firestoreQuotaDay());window.crmFirestoreUsage=firestoreUsage;try{localStorage.setItem(USAGE_KEY,JSON.stringify({day:firestoreUsage.day,reads:firestoreUsage.reads,writes:firestoreUsage.writes,deletes:firestoreUsage.deletes}))}catch{}const button=document.querySelector('#cloudSyncBtn');if(button){button.dataset.reads=String(firestoreUsage.session.reads);button.dataset.writes=String(firestoreUsage.session.writes);button.dataset.todayReads=String(firestoreUsage.reads);button.dataset.todayWrites=String(firestoreUsage.writes);button.title=statusTitle()}if(reason)console.info(`[crm-sync] ${reason}. ${usageSentence()}`)}
+function considerIdleReads(count){const step=crmSyncLogic.idleReadBudget(idleReadLog,count,Date.now());idleReadLog=step.entries;if(!step.tripped||syncBlocked())return;enterPause({kind:'reads',retryMs:10*60*1000,label:'Sync paused — saved here',stopListeners:true});console.error('[crm-sync] Paused because cloud reads kept repeating without any change.')}
+function noteUse(kind,count=1,reason=''){if(!count)return;firestoreUsage=crmSyncLogic.addFirestoreUse(firestoreUsage,kind,count,crmSyncLogic.firestoreQuotaDay());window.crmFirestoreUsage=firestoreUsage;try{localStorage.setItem(USAGE_KEY,JSON.stringify({day:firestoreUsage.day,reads:firestoreUsage.reads,writes:firestoreUsage.writes,deletes:firestoreUsage.deletes}))}catch{}if(kind==='writes'||kind==='deletes')idleReadLog=[];if(kind==='reads')considerIdleReads(count);const button=document.querySelector('#cloudSyncBtn');if(button){button.dataset.reads=String(firestoreUsage.session.reads);button.dataset.writes=String(firestoreUsage.session.writes);button.dataset.todayReads=String(firestoreUsage.reads);button.dataset.todayWrites=String(firestoreUsage.writes);button.title=statusTitle()}if(reason)console.info(`[crm-sync] ${reason}. ${usageSentence()}`)}
 function noteQuery(snapshot){if(!snapshot||snapshot.metadata?.fromCache)return;const changes=typeof snapshot.docChanges==='function'?snapshot.docChanges():[];noteUse('reads',changes.length||Math.max(snapshot.size||0,1))}
 function syncBlocked(){return Date.now()<syncBlockedUntil}
 function retryClock(){return syncBlockedUntil>Date.now()?new Date(syncBlockedUntil).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):''}
-function statusTitle(){const usage=usageSentence(),when=retryClock()?` Next automatic retry ${retryClock()}.`:'';if(syncBlockKind==='quota')return `Firebase’s daily cloud limit has been reached. Changes stay on this device and sync after the pause.${when} Tap to retry once. ${usage}`;if(syncBlockKind==='rejected')return `The cloud rejected the sync request, so automatic retries are paused. Changes stay on this device.${when} Tap to retry. ${usage}`;if(syncBlockKind==='loop')return `Sync was repeating, so it paused to protect the daily cloud limit. Changes stay on this device.${when} ${usage}`;if(syncBlockKind==='transient')return `Sync hit a temporary cloud error. Changes stay on this device.${when} ${usage}`;return usage}
-function pauseListeners(){cloudUnsubscribe?.();cloudUnsubscribe=null;openHouseUnsubscribe?.();openHouseUnsubscribe=null;window.crmWebsiteIntake?.stop?.()}
-function resumeListeners(){if(!cloudUser||!cloudDocument||syncBlocked())return;if(!cloudUnsubscribe)cloudUnsubscribe=cloudDocument.onSnapshot(receiveCloud,onRemoteError);if(!openHouseUnsubscribe)watchOpenHouseSubmissions();window.crmWebsiteIntake?.watch?.()}
+function statusTitle(){const usage=usageSentence(),when=retryClock()?` Next automatic retry ${retryClock()}.`:'';if(syncBlockKind==='quota')return `Firebase’s daily cloud limit has been reached. Changes stay on this device and sync after the pause.${when} Tap to retry once. ${usage}`;if(syncBlockKind==='rejected')return `The cloud rejected the sync request, so automatic retries are paused. Changes stay on this device.${when} Tap to retry. ${usage}`;if(syncBlockKind==='loop')return `Sync was repeating, so it paused to protect the daily cloud limit. Changes stay on this device.${when} ${usage}`;if(syncBlockKind==='reads')return `Cloud reads were repeating without any new changes, so sync paused to protect the daily limit. Changes stay on this device.${when} ${usage}`;if(syncBlockKind==='transient')return `Sync hit a temporary cloud error. Changes stay on this device.${when} ${usage}`;return usage}
+function stopManifestPoll(){usingManifestPoll=false;clearInterval(manifestPollTimer);manifestPollTimer=null}
+function pauseListeners(){cloudUnsubscribe?.();cloudUnsubscribe=null;openHouseUnsubscribe?.();openHouseUnsubscribe=null;window.crmWebsiteIntake?.stop?.();clearTimeout(listenRetryTimer);listenRetryTimer=null;clearTimeout(listenHealthyTimer);listenHealthyTimer=null;stopManifestPoll()}
+function resumeListeners(){if(!cloudUser||!cloudDocument||syncBlocked()||usingManifestPoll)return;if(!cloudUnsubscribe)cloudUnsubscribe=cloudDocument.onSnapshot(receiveCloud,onRemoteError);if(!openHouseUnsubscribe)watchOpenHouseSubmissions();window.crmWebsiteIntake?.watch?.()}
 function enterPause(policy){cloudSyncQueued=false;syncBlockedUntil=Date.now()+policy.retryMs;syncBlockKind=policy.kind;syncBlockLabel=policy.label;if(policy.stopListeners)pauseListeners();showSyncState(policy.label,'error');clearTimeout(syncRetryTimer);const retryAt=syncBlockedUntil;syncRetryTimer=setTimeout(()=>{if(Date.now()<retryAt)return;syncBlockedUntil=0;syncBlockKind='';if(!navigator.onLine){showSyncState('Offline — saved','synced');return}resumeListeners();syncFromServer('backoff')},policy.retryMs);console.info(`[crm-sync] paused (${policy.kind}) until ${new Date(syncBlockedUntil).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}. ${usageSentence()}`)}
 function pauseForCloudError(error){const first=crmSyncLogic.cloudErrorPolicy(error,1);pauseAttempts[first.kind]=(pauseAttempts[first.kind]||0)+1;enterPause(crmSyncLogic.cloudErrorPolicy(error,pauseAttempts[first.kind]));console.error('[crm-sync]',error)}
 function listenIsFlaky(error){const code=String(error?.code||'').toLowerCase(),message=String(error?.message||'');return ['unavailable','cancelled','aborted','deadline-exceeded','internal'].includes(code)||/network|proxy|ping|transport|failed to fetch|quic|http2/i.test(message)}
-let listenRetryTimer=null;
-function onRemoteError(error){console.error(error);if(!listenIsFlaky(error)){pauseForCloudError(error);return}cloudUnsubscribe?.();cloudUnsubscribe=null;if(syncBlocked())return;clearTimeout(listenRetryTimer);listenRetryTimer=setTimeout(()=>{if(!syncBlocked())resumeListeners()},1500)}
+function cloudManifestCanonical(){if(lastPushedHash)return lastPushedHash;if(lastSeenManifest)return lastSeenManifest;if(Object.keys(remoteHashes).length)return crmSyncLogic.canonicalSerialize(remoteHashes);return ''}
+function showAgreedSync(){if(localStorage.getItem(CLOUD_DIRTY_KEY)||!manifestAgrees)return false;showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return true}
+function rememberAgreement(){if(localStorage.getItem(CLOUD_DIRTY_KEY))return false;manifestAgrees=true;showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return true}
+function showSavedHere(){if(showAgreedSync())return;showSyncState('Saved on this device','synced')}
+function noteListenSuccess(){clearTimeout(listenHealthyTimer);listenHealthyTimer=setTimeout(()=>{listenFailures=0},MANIFEST_POLL_MS)}
+function startManifestPoll(){if(syncBlocked())return;usingManifestPoll=true;cloudUnsubscribe?.();cloudUnsubscribe=null;clearTimeout(listenRetryTimer);listenRetryTimer=null;showAgreedSync();if(manifestPollTimer)return;manifestPollTimer=setInterval(()=>{pollManifest().catch(error=>console.error(error))},MANIFEST_POLL_MS)}
+function noteListenFailure(){if(syncBlocked()||usingManifestPoll)return;listenFailures++;clearTimeout(listenRetryTimer);if(listenFailures>=3){startManifestPoll();return}listenRetryTimer=setTimeout(()=>{if(!syncBlocked()&&!usingManifestPoll)resumeListeners()},crmSyncLogic.listenRetryDelay(listenFailures))}
+async function pollManifest(){
+ if(syncBlocked()||!cloudDocument||!navigator.onLine||cloudSyncRunning)return;
+ try{
+  const snap=await cloudDocument.get();
+  noteUse('reads',1);
+  if(syncBlocked())return;
+  if(!snap.exists){showAgreedSync();return}
+  const hashes=snap.data()?.chunks||{},canonical=crmSyncLogic.canonicalSerialize(hashes),known=cloudManifestCanonical();
+  if(canonical&&known&&canonical===known){lastSeenManifest=canonical;if(localStorage.getItem(CLOUD_DIRTY_KEY)){await syncFromServer('poll');return}rememberAgreement();return}
+  idleReadLog=[];
+  lastSeenManifest=canonical;
+  manifestAgrees=false;
+  await syncFromServer('poll');
+ }catch(error){console.error(error);if(listenIsFlaky(error)){showAgreedSync()||showSavedHere();return}pauseForCloudError(error)}
+}
+function onRemoteError(error){console.error(error);if(!listenIsFlaky(error)){pauseForCloudError(error);return}cloudUnsubscribe?.();cloudUnsubscribe=null;if(syncBlocked())return;showAgreedSync();noteListenFailure()}
 function noteContentWrite(hash){const step=crmSyncLogic.repeatedContentWrites(contentWriteLog,hash,Date.now());contentWriteLog=step.entries;if(!step.tripped)return false;enterPause({kind:'loop',retryMs:5*60*1000,label:'Sync paused — saved here',stopListeners:true});console.error('[crm-sync] Paused because the same cloud save was written repeatedly.');return true}
 window.crmNoteFirestoreUse=noteUse;
 window.crmSyncBlocked=syncBlocked;
 window.crmPauseForCloudError=pauseForCloudError;
+window.crmNoteRemoteError=onRemoteError;
 loadUsage();
 async function publishPublicFile(document,meta){const snapshots=await Promise.all(Array.from({length:meta.chunks},(_,index)=>cloudFileRef(document.cloud_file_id,index).get()));noteUse('reads',snapshots.length);if(snapshots.some(snapshot=>!snapshot.exists))throw Error(`The file ${document.filename||''} has not finished syncing.`);await Promise.all(snapshots.map((snapshot,index)=>publicFileRef(meta.key,index).set({data:snapshot.data()?.data||'',index,mime_type:meta.mime_type,updated_at:meta.updated_at})));noteUse('writes',snapshots.length)}
 async function removePublicFile(meta){if(!meta?.key)return;const chunks=Number(meta.chunks||0);await Promise.all(Array.from({length:chunks},(_,index)=>publicFileRef(meta.key,index).delete()));if(chunks)noteUse('deletes',chunks)}
@@ -71,16 +97,27 @@ async function ensureChunks(hashes){
  for(const [id,hash] of Object.entries(hashes||{}))if(next.has(id))accepted[id]=hash;
  remoteChunkBodies=next;remoteHashes=accepted;return absent;
 }
+function rememberLocalPieces(hashes,pieces){
+ for(const piece of pieces||[]){
+  if(!hashes||hashes[piece.id]!==piece.hash)continue;
+  if(remoteHashes[piece.id]===piece.hash&&remoteChunkBodies.has(piece.id))continue;
+  remoteChunkBodies.set(piece.id,piece.body);
+  remoteHashes[piece.id]=piece.hash;
+ }
+}
 async function receiveCloud(snapshot){
  if(!cloudDocument||!snapshot)return;
  if(snapshot.metadata?.fromCache||snapshot.metadata?.hasPendingWrites)return;
  lastServerSnapshotAt=Date.now();
+ noteListenSuccess();
  if(syncBlocked())return;
  try{
-  if(!snapshot.exists){if(lastPushedHash||lastSeenManifest||Object.keys(remoteHashes).length||cloudSyncRunning)return;showSyncState('Uploading CRM…','busy');setTimeout(()=>syncFromServer('snapshot'),0);return}
+  if(!snapshot.exists){if(lastPushedHash||lastSeenManifest||Object.keys(remoteHashes).length||cloudSyncRunning){if(!cloudSyncRunning)showAgreedSync();return}showSyncState('Uploading CRM…','busy');setTimeout(()=>syncFromServer('snapshot'),0);return}
   noteUse('reads',1);
+  if(syncBlocked())return;
   const hashes=snapshot.data()?.chunks||{},incomingCanonical=crmSyncLogic.canonicalSerialize(hashes);
-  if(incomingCanonical&&(incomingCanonical===lastPushedHash||incomingCanonical===lastSeenManifest||incomingCanonical===crmSyncLogic.canonicalSerialize(remoteHashes))){if(!cloudSyncRunning&&!localStorage.getItem(CLOUD_DIRTY_KEY))showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return}
+  if(incomingCanonical&&(incomingCanonical===lastPushedHash||incomingCanonical===lastSeenManifest||incomingCanonical===crmSyncLogic.canonicalSerialize(remoteHashes))){if(!localStorage.getItem(CLOUD_DIRTY_KEY))rememberAgreement();return}
+  if(lastSeenManifest&&incomingCanonical!==lastSeenManifest)idleReadLog=[];
   if(cloudSyncRunning)return
   await ensureChunks(hashes);
   const incoming=crmSyncLogic.assembleCloudState(chunkRecords());
@@ -90,10 +127,10 @@ async function receiveCloud(snapshot){
    try{await write(reconciled)}finally{applyingCloud=false}
    return crmSyncLogic.needsCloudWrite(reconciled,incoming);
   });
-  if(changed){showSyncState('Syncing…','busy');setTimeout(()=>syncFromServer('snapshot'),0)}
-  else{localStorage.removeItem(CLOUD_DIRTY_KEY);showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced')}
+  if(changed){manifestAgrees=false;showSyncState('Syncing…','busy');setTimeout(()=>syncFromServer('snapshot'),0)}
+  else{localStorage.removeItem(CLOUD_DIRTY_KEY);rememberAgreement()}
   await refreshCloudUi();
- }catch(error){console.error(error);pauseForCloudError(error)}
+ }catch(error){console.error(error);if(listenIsFlaky(error)){showSavedHere();if(!syncBlocked())noteListenFailure();return}pauseForCloudError(error)}
 }
 async function runSyncBody(epoch){
  const pendingAtStart=localStorage.getItem(CLOUD_DIRTY_KEY);
@@ -114,7 +151,10 @@ async function runSyncBody(epoch){
  const manifestSnap=await cloudDocument.get();
  noteUse('reads',1);
  const freshHashes=manifestSnap.exists?(manifestSnap.data()?.chunks||{}):{};
- lastSeenManifest=crmSyncLogic.canonicalSerialize(freshHashes);
+ const seenCanonical=crmSyncLogic.canonicalSerialize(freshHashes);
+ if(lastSeenManifest&&seenCanonical!==lastSeenManifest)idleReadLog=[];
+ lastSeenManifest=seenCanonical;
+ rememberLocalPieces(freshHashes,crmSyncLogic.splitCloudState(cloudSafe(localState)));
  const absent=await ensureChunks(freshHashes);
  if(!syncStillCurrent(epoch))return false;
  const reconciled=merge(copy(localState),crmSyncLogic.assembleCloudState(chunkRecords()));
@@ -184,8 +224,8 @@ async function runSyncBody(epoch){
  if(!syncStillCurrent(epoch))return false;
  if(foldedLegacy)localStorage.setItem(LEGACY_IMPORT_KEY,new Date().toISOString());
  if(foldedV2)localStorage.setItem(V2_IMPORT_KEY,new Date().toISOString());
- if(outcome.followUp){cloudSyncQueued=true;showSyncState('Syncing…','busy')}
- else{localStorage.removeItem(CLOUD_DIRTY_KEY);pauseAttempts={quota:0,rejected:0,transient:0,loop:0};showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');console.info(`[crm-sync] ${usageSentence()}`)}
+ if(outcome.followUp){cloudSyncQueued=true;manifestAgrees=false;showSyncState('Syncing…','busy')}
+ else{localStorage.removeItem(CLOUD_DIRTY_KEY);pauseAttempts={quota:0,rejected:0,transient:0,loop:0};rememberAgreement();console.info(`[crm-sync] ${usageSentence()}`)}
  if(!syncBlocked()&&(wroteCloud||publicPublishPending||!localStorage.getItem(PUBLIC_PUBLISH_KEY)))await publishPublicListings(outcome.merged);
  await refreshCloudUi();
  return true;
@@ -197,12 +237,12 @@ async function syncFromServer(source){
   const wait=syncBlockKind==='quota'?60000:15000;
   if(Date.now()-lastManualAttemptAt<wait){if(syncBlocked())showPausedState();return false}
   lastManualAttemptAt=Date.now();
-  syncBlockedUntil=0;syncBlockKind='';clearTimeout(syncRetryTimer);
+  syncBlockedUntil=0;syncBlockKind='';clearTimeout(syncRetryTimer);listenFailures=0;if(usingManifestPoll)stopManifestPoll();
  }else if(syncBlocked()){showPausedState();return false}
  if(cloudSyncRunning){if(localStorage.getItem(CLOUD_DIRTY_KEY))cloudSyncQueued=true;return false}
  const epoch=++syncEpoch;
  cloudSyncRunning=true;showSyncState('Checking cloud…','busy');
- const timer=setTimeout(()=>{if(!syncStillCurrent(epoch))return;syncEpoch++;cloudSyncRunning=false;cloudSyncQueued=false;pauseForCloudError(Object.assign(new Error('Sync is taking too long. Your changes are saved on this device.'),{code:'deadline-exceeded'}))},45000);
+ const timer=setTimeout(()=>{if(!syncStillCurrent(epoch))return;syncEpoch++;cloudSyncRunning=false;cloudSyncQueued=false;console.error('[crm-sync] Sync is taking too long. Your changes are saved on this device.');showSavedHere();if(!syncBlocked())noteListenFailure()},45000);
  try{
   const synced=await runSyncBody(epoch);
   if(!syncStillCurrent(epoch))return false;
@@ -213,10 +253,11 @@ async function syncFromServer(source){
   clearTimeout(timer);
   console.error(error);
   cloudSyncQueued=false;
+  if(listenIsFlaky(error)){showSavedHere();if(!syncBlocked())noteListenFailure();return false}
   pauseForCloudError(error);
   return false;
  }finally{
-  if(syncStillCurrent(epoch)){clearTimeout(timer);cloudSyncRunning=false;if(syncBlocked())cloudSyncQueued=false;else if(cloudSyncQueued)queueAnotherSync()}
+  if(syncStillCurrent(epoch)){clearTimeout(timer);cloudSyncRunning=false;if(syncBlocked())cloudSyncQueued=false;else if(cloudSyncQueued)queueAnotherSync();else if(!cloudUnsubscribe)resumeListeners()}
  }
 }
 async function importOpenHouseSubmissions(snapshot){if(syncBlocked()||openHouseImportRunning||!snapshot||snapshot.empty)return;openHouseImportRunning=true;try{for(const document of snapshot.docs){const lead=document.data(),current=await read(),email=String(lead.email||'').trim().toLowerCase(),phone=String(lead.phone||'').replace(/\D/g,''),existing=(current.tables.contacts||[]).find(c=>(email&&String(c.email||'').trim().toLowerCase()===email)||(phone&&String(c.phone||'').replace(/\D/g,'')===phone));const roles=String(lead.role||'Buyer').split(',').filter(x=>['Buyer','Seller'].includes(x));let contact;if(existing){contact=await localApi(`/contacts/${existing.id}`,{method:'PUT',body:JSON.stringify({...existing,roles:[...new Set([...(existing.roles||[]),...roles])],budget_min:Number(lead.budget_min||existing.budget_min||0),budget_max:Number(lead.budget_max||existing.budget_max||0),bedrooms:Number(lead.bedrooms||existing.bedrooms||0),pool:lead.pool||existing.pool||'',area:lead.area||existing.area||'',subdivision:lead.subdivision||existing.subdivision||'',important_feature:lead.important_feature||existing.important_feature||''})});const after=await read();for(const role of roles){const type=role.toLowerCase();if(!(after.tables.opportunities||[]).some(x=>x.contact_id===contact.id&&x.type===type&&x.status!=='closed'))await localApi('/opportunities',{method:'POST',body:JSON.stringify({contact_id:contact.id,type,stage:'New Lead',title:`${role} opportunity`,value:0,details:{},status:'active'})})}}else{contact=await localApi('/contacts',{method:'POST',body:JSON.stringify({first_name:lead.first_name,last_name:lead.last_name,phone:lead.phone,email:lead.email,preferred_contact:'Text',source:'Open House',roles,budget_min:Number(lead.budget_min||0),budget_max:Number(lead.budget_max||0),bedrooms:Number(lead.bedrooms||0),pool:lead.pool||'',area:lead.area||'',subdivision:lead.subdivision||'',important_feature:lead.important_feature||'',tags:['Open House Sign-in'],notes:[lead.timeframe&&`Timeframe: ${lead.timeframe}`,lead.agent_status&&`Working with agent: ${lead.agent_status}`,lead.preapproved&&`Financing: ${lead.preapproved}`,lead.listing_address&&`Visited: ${lead.listing_address}`].filter(Boolean).join('\n'),apply_plan:true})})}
@@ -230,11 +271,12 @@ clearTimeout(cloudWriteTimer);while(cloudSyncRunning)await new Promise(resolve=>
 await document.ref.update({imported:true,imported_at:firebase.firestore.FieldValue.serverTimestamp(),imported_by:cloudUser.uid,contact_id:contact.id});noteUse('writes',1,'open house import');if(typeof refreshNotifications==='function')await refreshNotifications();if(typeof toast==='function')toast(`New open-house lead: ${lead.first_name} ${lead.last_name}`)}}catch(error){console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota'||policy.kind==='rejected')pauseForCloudError(error);else if(!syncBlocked())showSyncState('Lead import error','error')}finally{openHouseImportRunning=false}}
 function watchOpenHouseSubmissions(){openHouseUnsubscribe?.();openHouseUnsubscribe=firebase.firestore().collection('open_house_submissions').where('imported','==',false).onSnapshot(snapshot=>{noteQuery(snapshot);importOpenHouseSubmissions(snapshot)},onRemoteError)}
 function wireSyncButton(){const button=syncButton();if(!button||!cloudUser)return;button.disabled=false;button.onclick=()=>syncFromServer('manual');if(!button.title)button.title='Check for updates from your other devices'}
-function requestCloudRefresh(){if(!cloudUser||!navigator.onLine||syncBlocked())return;if(!cloudUnsubscribe){resumeListeners();syncFromServer('refresh');return}if(localStorage.getItem(CLOUD_DIRTY_KEY))syncFromServer('refresh')}
-async function connectCloud(user){if(user.email?.toLowerCase()!==CRM_OWNER_EMAIL){await firebase.auth().signOut();alert('This CRM is restricted to the owner’s Google account.');return}const sameSession=cloudUser?.uid===user.uid&&cloudUnsubscribe;cloudUser=user;v2Document=firebase.firestore().doc(`users/${user.uid}/crm/main-v2`);legacyDocument=firebase.firestore().doc(`users/${user.uid}/crm/main`);cloudDocument=firebase.firestore().doc(`users/${user.uid}/crm/manifest-v3`);wireSyncButton();if(syncBlocked()){showPausedState();return}if(sameSession)return;showSyncState('Connecting…','busy');try{resumeListeners()}finally{wireSyncButton()}const current=await read();createDailyBackup(current).catch(error=>{console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota')pauseForCloudError(error)});syncPendingDocumentFiles();syncFromServer('connect')}
+function requestCloudRefresh(){if(!cloudUser||!navigator.onLine||syncBlocked())return;if(usingManifestPoll){pollManifest().catch(error=>console.error(error));return}if(!cloudUnsubscribe){resumeListeners();if(localStorage.getItem(CLOUD_DIRTY_KEY))syncFromServer('refresh');return}if(localStorage.getItem(CLOUD_DIRTY_KEY))syncFromServer('refresh')}
+async function connectCloud(user){if(user.email?.toLowerCase()!==CRM_OWNER_EMAIL){await firebase.auth().signOut();alert('This CRM is restricted to the owner’s Google account.');return}const sameSession=cloudUser?.uid===user.uid&&(cloudUnsubscribe||usingManifestPoll);cloudUser=user;v2Document=firebase.firestore().doc(`users/${user.uid}/crm/main-v2`);legacyDocument=firebase.firestore().doc(`users/${user.uid}/crm/main`);cloudDocument=firebase.firestore().doc(`users/${user.uid}/crm/manifest-v3`);wireSyncButton();if(syncBlocked()){showPausedState();return}if(sameSession)return;showSyncState('Connecting…','busy');const current=await read();createDailyBackup(current).catch(error=>{console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota')pauseForCloudError(error)});syncPendingDocumentFiles();await syncFromServer('connect');wireSyncButton()}
 // Offline records stay in IndexedDB. Firestore multi-tab persistence was crashing the client after a rejected write.
-async function initializeCloudSync(){if(!window.firebase){installSignInButton();showSyncState('Sync unavailable','error');return}try{firebase.initializeApp(firebaseConfig);await firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL);window.dispatchEvent(new CustomEvent('crm:firebase-ready'));console.info(`[crm-sync] ${usageSentence()}`);firebase.auth().onAuthStateChanged(user=>user?connectCloud(user):installSignInButton())}catch(error){console.error(error);installSignInButton();showSyncState('Try sign in again','error')}}
-document.addEventListener('crm:local-write',()=>{if(applyingCloud)return;localStorage.setItem(CLOUD_DIRTY_KEY,new Date().toISOString());if(!cloudDocument)return;clearTimeout(cloudWriteTimer);if(!navigator.onLine){showSyncState('Offline — saved','synced');return}if(syncBlocked()){showPausedState();return}showSyncState('Syncing…','busy');cloudWriteTimer=setTimeout(async()=>{try{if(syncBlocked()){showPausedState();return}if(!navigator.onLine){showSyncState('Offline — saved','synced');return}await syncPendingDocumentFiles();await syncFromServer('edit');if(!syncBlocked())await createDailyBackup(await read())}catch(error){console.error(error);pauseForCloudError(error)}},500)});
+// Long polling does not depend on an HTTP/2 stream. Auto-detect still chooses streaming when the browser claims to support it, and this network's proxy then drops that stream.
+async function initializeCloudSync(){if(!window.firebase){installSignInButton();showSyncState('Sync unavailable','error');return}try{firebase.initializeApp(firebaseConfig);try{firebase.firestore().settings({experimentalForceLongPolling:true})}catch(error){console.error('[crm-sync] Could not enable long polling.',error)}await firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL);window.dispatchEvent(new CustomEvent('crm:firebase-ready'));console.info(`[crm-sync] ${usageSentence()}`);firebase.auth().onAuthStateChanged(user=>user?connectCloud(user):installSignInButton())}catch(error){console.error(error);installSignInButton();showSyncState('Try sign in again','error')}}
+document.addEventListener('crm:local-write',()=>{if(applyingCloud)return;manifestAgrees=false;localStorage.setItem(CLOUD_DIRTY_KEY,new Date().toISOString());if(!cloudDocument)return;clearTimeout(cloudWriteTimer);if(!navigator.onLine){showSyncState('Offline — saved','synced');return}if(syncBlocked()){showPausedState();return}showSyncState('Syncing…','busy');cloudWriteTimer=setTimeout(async()=>{try{if(syncBlocked()){showPausedState();return}if(!navigator.onLine){showSyncState('Offline — saved','synced');return}await syncPendingDocumentFiles();await syncFromServer('edit');if(!syncBlocked())await createDailyBackup(await read())}catch(error){console.error(error);pauseForCloudError(error)}},500)});
 document.addEventListener('crm:document-delete',event=>deleteCloudFile(event.detail).catch(error=>{console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota'||policy.kind==='rejected')pauseForCloudError(error)}));
 window.addEventListener('online',()=>{if(!cloudUser||syncBlocked())return;showSyncState('Reconnecting…','busy');resumeListeners();syncFromServer('online')});
 window.addEventListener('offline',()=>{if(cloudUser)showSyncState('Offline — saved','synced')});
