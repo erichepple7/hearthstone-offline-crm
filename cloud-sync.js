@@ -192,7 +192,11 @@ async function runSyncBody(epoch){
  let wroteCloud=!contentMatches&&(toWrite.length>0||toRemove.length>0||crmSyncLogic.canonicalSerialize(ourHashes)!==crmSyncLogic.canonicalSerialize(freshHashes));
  function rememberPieces(nextPieces,nextHashes){remoteChunkBodies=new Map(nextPieces.map(piece=>[piece.id,piece.body]));remoteHashes={...nextHashes};lastPushedHash=crmSyncLogic.canonicalSerialize(nextHashes)}
  const manifestVersion=Number(manifestSnap.exists?manifestSnap.data()?.hashVersion||0:HASH_VERSION);
- const bodiesMatch=pieces.every(piece=>{const stored=remoteChunkBodies.get(piece.id);return stored==null||crmSyncLogic.shortHash(stored)===piece.hash});
+ async function loadChunkBody(id){if(remoteChunkBodies.has(id))return remoteChunkBodies.get(id);traceRead(`users/${cloudUser?.uid||''}/crm/part-${id}`,'part hash differs from manifest');const snap=await chunkDoc(id).get();noteUse('reads',1);if(syncBlocked())return null;const body=snap.exists&&snap.data()?snap.data().body:null;if(body!=null)remoteChunkBodies.set(id,body);return body}
+ for(const id of Object.keys(freshHashes))if(freshHashes[id]!==ourHashes[id])await loadChunkBody(id);
+ for(const piece of pieces)if(!remoteChunkBodies.has(piece.id))await loadChunkBody(piece.id);
+ if(syncBlocked()){cloudSyncQueued=false;return false}
+ const bodiesMatch=pieces.length>0&&pieces.every(piece=>{const stored=remoteChunkBodies.get(piece.id);return stored!=null&&crmSyncLogic.shortHash(stored)===piece.hash})&&Object.keys(freshHashes).every(id=>{const stored=remoteChunkBodies.get(id);return stored!=null&&crmSyncLogic.shortHash(stored)===ourHashes[id]});
  if(manifestSnap.exists&&bodiesMatch&&(!contentMatches||manifestVersion!==HASH_VERSION)){
   await cloudDocument.set({format:3,hashVersion:HASH_VERSION,chunks:ourHashes,content:contentHash});
   noteUse('writes',1,'manifest hash upgrade');

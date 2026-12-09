@@ -223,6 +223,28 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   assert.strictEqual(again.tables.contacts.find(item=>item.id===contact.id).updated_at,'2026-12-06T15:00:00.000Z');
   assert.strictEqual(again.tables.tasks.find(item=>item.id===21).listing_address,'18 Pine Street');
  });
+ await test('another device contact edit is not hidden when this device has no cached part',async()=>{
+  const harness=seededCrm();
+  const manifest=harness.docs.get(harness.manifestPath);
+  const id=Object.keys(manifest.chunks).find(key=>key.startsWith('t_contacts'));
+  const partPath='users/owner/crm/part-'+id;
+  const body=JSON.parse(JSON.stringify(harness.docs.get(partPath).body));
+  const row=body.find(item=>item&&item.first_name);
+  row.first_name='FromDeviceB';
+  row.updated_at='2026-12-09T20:00:00.000Z';
+  row._modified_at='2026-12-09T20:00:00.000Z';
+  harness.docs.set(partPath,{body});
+  manifest.chunks[id]=logic.shortHash(body);
+  manifest.hashVersion=2;
+  harness.docs.set(harness.manifestPath,manifest);
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await harness.settle();
+  const savedBody=harness.docs.get(partPath).body;
+  const saved=harness.docs.get(harness.manifestPath);
+  assert.ok(JSON.stringify(savedBody).includes('FromDeviceB'));
+  assert.strictEqual(saved.chunks[id],logic.shortHash(savedBody));
+  assert.ok(harness.counts.partReads>=1);
+ });
  await test('an old manifest hash is rewritten once and does not keep checking',async()=>{
   const harness=seededCrm();
   const manifest=harness.docs.get(harness.manifestPath);
