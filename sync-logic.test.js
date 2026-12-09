@@ -238,6 +238,14 @@ test('quota errors pause and rejected requests do not retry immediately',()=>{
  assert.ok(transient.retryMs>=5000);
 });
 
+test('only repeated writes of the same cloud content count as a loop',()=>{
+ let log=[];
+ for(let i=1;i<=3;i++){const step=logic.repeatedContentWrites(log,'same',i*1000);log=step.entries;assert.strictEqual(step.tripped,false)}
+ assert.strictEqual(logic.repeatedContentWrites(log,'same',4000).tripped,true);
+ let edits=[];
+ for(let i=1;i<=6;i++){const step=logic.repeatedContentWrites(edits,'edit-'+i,i*1000);edits=step.entries;assert.strictEqual(step.tripped,false)}
+});
+
 test('automatic sync attempts trip a circuit breaker before they can drain a day of quota',()=>{
  let budget={stamps:[]};
  for(let i=0;i<30;i++)budget=logic.automaticSyncBudget(budget.stamps,1_000_000+i*1000);

@@ -3,7 +3,7 @@ window.crmFirebaseConfig=firebaseConfig;
 const CRM_OWNER_EMAIL='erichepple7@gmail.com';
 const CLOUD_DIRTY_KEY='crm_cloud_pending_changes',LEGACY_IMPORT_KEY='crm_legacy_folded_v1',V2_IMPORT_KEY='crm_main_v2_folded_v1',PUBLIC_PUBLISH_KEY='crm_public_publish_v2',USAGE_KEY='crm_firestore_usage_day';
 let cloudUser=null,cloudDocument=null,legacyDocument=null,v2Document=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false,publicPublishPending=false,syncEpoch=0,lastServerSnapshotAt=0;
-let syncBlockedUntil=0,syncBlockKind='',syncBlockLabel='',syncRetryTimer=null,pauseAttempts={quota:0,rejected:0,transient:0,loop:0},lastPushedHash='',lastManualAttemptAt=0,automaticAttempts=[],chainedSyncs=0,remoteChunkBodies=new Map(),remoteHashes={};
+let syncBlockedUntil=0,syncBlockKind='',syncBlockLabel='',syncRetryTimer=null,pauseAttempts={quota:0,rejected:0,transient:0,loop:0},lastPushedHash='',lastSeenManifest='',lastManualAttemptAt=0,remoteChunkBodies=new Map(),remoteHashes={},contentWriteLog=[];
 let firestoreUsage={day:'',reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}};
 function publicListingInfoUrl(listingId,address){const url=new URL('https://erichepple7.github.io/hearthstone-offline-crm/open-house.html');url.searchParams.set('listing',String(listingId||''));url.searchParams.set('address',address||'Property');url.searchParams.set('preview','1');return url.href}
 
@@ -26,7 +26,7 @@ function pauseForCloudError(error){const first=crmSyncLogic.cloudErrorPolicy(err
 function listenIsFlaky(error){const code=String(error?.code||'').toLowerCase(),message=String(error?.message||'');return ['unavailable','cancelled','aborted','deadline-exceeded','internal'].includes(code)||/network|proxy|ping|transport|failed to fetch|quic|http2/i.test(message)}
 let listenRetryTimer=null;
 function onRemoteError(error){console.error(error);if(!listenIsFlaky(error)){pauseForCloudError(error);return}cloudUnsubscribe?.();cloudUnsubscribe=null;if(syncBlocked())return;clearTimeout(listenRetryTimer);listenRetryTimer=setTimeout(()=>{if(!syncBlocked())resumeListeners()},1500)}
-function tripAutomaticBudget(){const budget=crmSyncLogic.automaticSyncBudget(automaticAttempts,Date.now());automaticAttempts=budget.stamps;if(!budget.tripped)return false;automaticAttempts=[];enterPause({kind:'loop',retryMs:5*60*1000,label:'Sync paused — saved here',stopListeners:true});console.error('[crm-sync] Paused because sync was repeating. This protects the daily Firestore quota.');return true}
+function noteContentWrite(hash){const step=crmSyncLogic.repeatedContentWrites(contentWriteLog,hash,Date.now());contentWriteLog=step.entries;if(!step.tripped)return false;enterPause({kind:'loop',retryMs:5*60*1000,label:'Sync paused — saved here',stopListeners:true});console.error('[crm-sync] Paused because the same cloud save was written repeatedly.');return true}
 window.crmNoteFirestoreUse=noteUse;
 window.crmSyncBlocked=syncBlocked;
 window.crmPauseForCloudError=pauseForCloudError;
@@ -77,11 +77,11 @@ async function receiveCloud(snapshot){
  lastServerSnapshotAt=Date.now();
  if(syncBlocked())return;
  try{
-  if(!snapshot.exists){if(lastPushedHash||Object.keys(remoteHashes).length||cloudSyncRunning)return;showSyncState('Uploading CRM…','busy');setTimeout(()=>syncFromServer('snapshot'),0);return}
+  if(!snapshot.exists){if(lastPushedHash||lastSeenManifest||Object.keys(remoteHashes).length||cloudSyncRunning)return;showSyncState('Uploading CRM…','busy');setTimeout(()=>syncFromServer('snapshot'),0);return}
   noteUse('reads',1);
   const hashes=snapshot.data()?.chunks||{},incomingCanonical=crmSyncLogic.canonicalSerialize(hashes);
-  if(incomingCanonical&&(incomingCanonical===lastPushedHash||incomingCanonical===crmSyncLogic.canonicalSerialize(remoteHashes))){if(!cloudSyncRunning&&!localStorage.getItem(CLOUD_DIRTY_KEY))showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return}
-  if(cloudSyncRunning){cloudSyncQueued=true;return}
+  if(incomingCanonical&&(incomingCanonical===lastPushedHash||incomingCanonical===lastSeenManifest||incomingCanonical===crmSyncLogic.canonicalSerialize(remoteHashes))){if(!cloudSyncRunning&&!localStorage.getItem(CLOUD_DIRTY_KEY))showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return}
+  if(cloudSyncRunning)return
   await ensureChunks(hashes);
   const incoming=crmSyncLogic.assembleCloudState(chunkRecords());
   const changed=await withCrmLock(async()=>{
@@ -114,6 +114,7 @@ async function runSyncBody(epoch){
  const manifestSnap=await cloudDocument.get();
  noteUse('reads',1);
  const freshHashes=manifestSnap.exists?(manifestSnap.data()?.chunks||{}):{};
+ lastSeenManifest=crmSyncLogic.canonicalSerialize(freshHashes);
  const absent=await ensureChunks(freshHashes);
  if(!syncStillCurrent(epoch))return false;
  const reconciled=merge(copy(localState),crmSyncLogic.assembleCloudState(chunkRecords()));
@@ -133,6 +134,7 @@ async function runSyncBody(epoch){
   for(const piece of pieces){if(freshHashes[piece.id]===piece.hash)continue;const doc={body:piece.body};if(crmSyncLogic.cloudPayloadTooLarge(doc))throw Object.assign(new Error('One CRM record is too large to save in the cloud.'),{code:'invalid-argument',tooBig:true});await chunkDoc(piece.id).set(doc)}
   if(pieces.length)noteUse('writes',pieces.filter(piece=>freshHashes[piece.id]!==piece.hash).length,'crm save');
   lastPushedHash=crmSyncLogic.canonicalSerialize(ourHashes);
+  if(noteContentWrite(contentHash))return false;
   await cloudDocument.set({format:3,chunks:ourHashes,content:contentHash});
   noteUse('writes',1,'crm manifest');
   rememberPieces(pieces,ourHashes);
@@ -165,7 +167,7 @@ async function runSyncBody(epoch){
    if(crmSyncLogic.canonicalSerialize(next)!==crmSyncLogic.canonicalSerialize(base)){lastPushedHash=crmSyncLogic.canonicalSerialize(next);transaction.set(cloudDocument,{format:3,chunks:next,content:contentHash});writes++}
    committed={writes,next,pieces:nextPieces,removed:Object.keys(base).filter(id=>!next[id])};
   });
-  if(committed?.writes)noteUse('writes',committed.writes,'crm save');
+  if(committed?.writes){noteUse('writes',committed.writes,'crm save');if(noteContentWrite(contentHash))return false}
   for(const id of committed?.removed||[])await chunkDoc(id).delete().catch(()=>{});
   if(committed?.removed?.length)noteUse('deletes',committed.removed.length);
   if(committed){rememberPieces(committed.pieces,committed.next);wroteCloud=committed.writes>0;console.info(`[crm-sync] saved ${committed.pieces.length} cloud parts. ${usageSentence()}`)}
@@ -177,7 +179,7 @@ async function runSyncBody(epoch){
   const newerLocalWrite=localStorage.getItem(CLOUD_DIRTY_KEY)!==pendingAtStart;
   applyingCloud=true;
   try{await write(merged)}finally{applyingCloud=false}
-  return {merged,followUp:newerLocalWrite||crmSyncLogic.needsCloudWrite(merged,serverMerged)};
+  return {merged,followUp:crmSyncLogic.shortHash(cloudSafe(merged))!==contentHash};
  });
  if(!syncStillCurrent(epoch))return false;
  if(foldedLegacy)localStorage.setItem(LEGACY_IMPORT_KEY,new Date().toISOString());
@@ -195,12 +197,9 @@ async function syncFromServer(source){
   const wait=syncBlockKind==='quota'?60000:15000;
   if(Date.now()-lastManualAttemptAt<wait){if(syncBlocked())showPausedState();return false}
   lastManualAttemptAt=Date.now();
-  syncBlockedUntil=0;syncBlockKind='';clearTimeout(syncRetryTimer);automaticAttempts=[];chainedSyncs=0;
+  syncBlockedUntil=0;syncBlockKind='';clearTimeout(syncRetryTimer);
  }else if(syncBlocked()){showPausedState();return false}
- else if((source==='chain'||source==='snapshot')&&chainedSyncs>5){enterPause({kind:'loop',retryMs:5*60*1000,label:'Sync paused — saved here',stopListeners:true});return false}
- else if(source!=='chain'&&source!=='snapshot')chainedSyncs=0;
- if(source!=='manual'&&tripAutomaticBudget())return false;
- if(cloudSyncRunning){cloudSyncQueued=true;return false}
+ if(cloudSyncRunning){if(localStorage.getItem(CLOUD_DIRTY_KEY))cloudSyncQueued=true;return false}
  const epoch=++syncEpoch;
  cloudSyncRunning=true;showSyncState('Checking cloud…','busy');
  const timer=setTimeout(()=>{if(!syncStillCurrent(epoch))return;syncEpoch++;cloudSyncRunning=false;cloudSyncQueued=false;pauseForCloudError(Object.assign(new Error('Sync is taking too long. Your changes are saved on this device.'),{code:'deadline-exceeded'}))},45000);
@@ -217,9 +216,7 @@ async function syncFromServer(source){
   pauseForCloudError(error);
   return false;
  }finally{
-  // A listener-driven sync must keep the chain count. Resetting it here let a
-  // snapshot that still looked dirty start a fresh loop after every write.
-  if(syncStillCurrent(epoch)){clearTimeout(timer);cloudSyncRunning=false;if(syncBlocked())cloudSyncQueued=false;else if(cloudSyncQueued){chainedSyncs++;if(chainedSyncs>5){cloudSyncQueued=false;enterPause({kind:'loop',retryMs:5*60*1000,label:'Sync paused — saved here',stopListeners:true})}else queueAnotherSync()}else chainedSyncs=0}
+  if(syncStillCurrent(epoch)){clearTimeout(timer);cloudSyncRunning=false;if(syncBlocked())cloudSyncQueued=false;else if(cloudSyncQueued)queueAnotherSync()}
  }
 }
 async function importOpenHouseSubmissions(snapshot){if(syncBlocked()||openHouseImportRunning||!snapshot||snapshot.empty)return;openHouseImportRunning=true;try{for(const document of snapshot.docs){const lead=document.data(),current=await read(),email=String(lead.email||'').trim().toLowerCase(),phone=String(lead.phone||'').replace(/\D/g,''),existing=(current.tables.contacts||[]).find(c=>(email&&String(c.email||'').trim().toLowerCase()===email)||(phone&&String(c.phone||'').replace(/\D/g,'')===phone));const roles=String(lead.role||'Buyer').split(',').filter(x=>['Buyer','Seller'].includes(x));let contact;if(existing){contact=await localApi(`/contacts/${existing.id}`,{method:'PUT',body:JSON.stringify({...existing,roles:[...new Set([...(existing.roles||[]),...roles])],budget_min:Number(lead.budget_min||existing.budget_min||0),budget_max:Number(lead.budget_max||existing.budget_max||0),bedrooms:Number(lead.bedrooms||existing.bedrooms||0),pool:lead.pool||existing.pool||'',area:lead.area||existing.area||'',subdivision:lead.subdivision||existing.subdivision||'',important_feature:lead.important_feature||existing.important_feature||''})});const after=await read();for(const role of roles){const type=role.toLowerCase();if(!(after.tables.opportunities||[]).some(x=>x.contact_id===contact.id&&x.type===type&&x.status!=='closed'))await localApi('/opportunities',{method:'POST',body:JSON.stringify({contact_id:contact.id,type,stage:'New Lead',title:`${role} opportunity`,value:0,details:{},status:'active'})})}}else{contact=await localApi('/contacts',{method:'POST',body:JSON.stringify({first_name:lead.first_name,last_name:lead.last_name,phone:lead.phone,email:lead.email,preferred_contact:'Text',source:'Open House',roles,budget_min:Number(lead.budget_min||0),budget_max:Number(lead.budget_max||0),bedrooms:Number(lead.bedrooms||0),pool:lead.pool||'',area:lead.area||'',subdivision:lead.subdivision||'',important_feature:lead.important_feature||'',tags:['Open House Sign-in'],notes:[lead.timeframe&&`Timeframe: ${lead.timeframe}`,lead.agent_status&&`Working with agent: ${lead.agent_status}`,lead.preapproved&&`Financing: ${lead.preapproved}`,lead.listing_address&&`Visited: ${lead.listing_address}`].filter(Boolean).join('\n'),apply_plan:true})})}
