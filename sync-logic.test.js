@@ -274,4 +274,45 @@ test('public listing field order matches when the values match',()=>{
  assert.strictEqual(logic.canonicalSerialize(value),logic.canonicalSerialize(firestoreOrder));
 });
 
+test('a database larger than one cloud document splits, round-trips, and an edit touches one part',()=>{
+ const contacts=[];
+ for(let id=1;id<=1600;id++)contacts.push({id,first_name:'Client'+id,notes:'n'.repeat(800),_modified_at:'2026-12-01T00:00:00.000Z'});
+ const payload=logic.cloudPayload(state({tables:{contacts}}));
+ assert.strictEqual(logic.cloudPayloadTooLarge(payload),true);
+ const pieces=logic.splitCloudState(payload);
+ assert.ok(pieces.length>1);
+ for(const piece of pieces)assert.strictEqual(logic.cloudPayloadTooLarge({body:piece.body}),false);
+ const assembled=logic.assembleCloudState(pieces);
+ assert.strictEqual(logic.needsCloudWrite(payload,assembled),false);
+ assert.strictEqual(assembled.tables.contacts.length,1600);
+ const edited=logic.cloudPayload(JSON.parse(JSON.stringify(payload)));
+ edited.tables.contacts.find(item=>item.id===1).notes='changed';
+ const next=logic.splitCloudState(edited);
+ const before=new Map(pieces.map(piece=>[piece.id,piece.hash]));
+ const changed=next.filter(piece=>before.get(piece.id)!==piece.hash);
+ assert.strictEqual(changed.length,1);
+ assert.strictEqual(logic.assembleCloudState(next).tables.contacts.find(item=>item.id===1).notes,'changed');
+});
+
+test('row order does not change cloud part hashes',()=>{
+ const ada={id:1,first_name:'Ada',_modified_at:'2026-12-01T00:00:00.000Z'};
+ const grace={id:2,first_name:'Grace',_modified_at:'2026-12-01T00:00:00.000Z'};
+ const left=logic.splitCloudState(logic.cloudPayload(state({tables:{contacts:[ada,grace]},deleted:{tasks:{4:'2026-12-08T15:00:00.000Z'}}})));
+ const right=logic.splitCloudState(logic.cloudPayload(state({tables:{contacts:[grace,ada]},deleted:{tasks:{4:'2026-12-08T15:00:00.000Z'}}})));
+ assert.deepStrictEqual(left.map(piece=>[piece.id,piece.hash]),right.map(piece=>[piece.id,piece.hash]));
+ const assembled=logic.assembleCloudState(left);
+ assert.strictEqual(assembled.deleted.tasks['4'],'2026-12-08T15:00:00.000Z');
+ assert.deepStrictEqual(assembled.tables.contacts.map(item=>item.id),[1,2]);
+});
+
+test('one oversized record is stored in pieces and comes back whole',()=>{
+ const payload=logic.cloudPayload(state({tables:{contacts:[{id:1,first_name:'Ada',notes:'x'.repeat(800000),_modified_at:'2026-12-01T00:00:00.000Z'}]}}));
+ const pieces=logic.splitCloudState(payload);
+ assert.ok(pieces.length>1);
+ for(const piece of pieces)assert.strictEqual(logic.cloudPayloadTooLarge({body:piece.body}),false);
+ const assembled=logic.assembleCloudState(pieces);
+ assert.strictEqual(assembled.tables.contacts[0].notes.length,800000);
+ assert.strictEqual(logic.needsCloudWrite(payload,assembled),false);
+});
+
 console.log('all sync tests passed');

@@ -1,9 +1,9 @@
 const firebaseConfig={apiKey:'AIzaSyDJja4KxdCJ-GZ7lE_krRMoX7dF5RGtSKw',authDomain:'hearthstone-real-estate-crm.firebaseapp.com',projectId:'hearthstone-real-estate-crm',storageBucket:'hearthstone-real-estate-crm.firebasestorage.app',messagingSenderId:'694415647324',appId:'1:694415647324:web:f8bf3a1e9b529b0f1c3c99'};
 window.crmFirebaseConfig=firebaseConfig;
 const CRM_OWNER_EMAIL='erichepple7@gmail.com';
-const CLOUD_DIRTY_KEY='crm_cloud_pending_changes',LEGACY_IMPORT_KEY='crm_legacy_folded_v1',PUBLIC_PUBLISH_KEY='crm_public_publish_v2',USAGE_KEY='crm_firestore_usage_day';
-let cloudUser=null,cloudDocument=null,legacyDocument=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false,publicPublishPending=false,syncEpoch=0,lastServerSnapshotAt=0;
-let syncBlockedUntil=0,syncBlockKind='',syncBlockLabel='',syncRetryTimer=null,pauseAttempts={quota:0,rejected:0,transient:0,loop:0},lastWrittenCanonical='',lastManualAttemptAt=0,automaticAttempts=[],chainedSyncs=0;
+const CLOUD_DIRTY_KEY='crm_cloud_pending_changes',LEGACY_IMPORT_KEY='crm_legacy_folded_v1',V2_IMPORT_KEY='crm_main_v2_folded_v1',PUBLIC_PUBLISH_KEY='crm_public_publish_v2',USAGE_KEY='crm_firestore_usage_day';
+let cloudUser=null,cloudDocument=null,legacyDocument=null,v2Document=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false,publicPublishPending=false,syncEpoch=0,lastServerSnapshotAt=0;
+let syncBlockedUntil=0,syncBlockKind='',syncBlockLabel='',syncRetryTimer=null,pauseAttempts={quota:0,rejected:0,transient:0,loop:0},lastPushedHash='',lastManualAttemptAt=0,automaticAttempts=[],chainedSyncs=0,remoteChunkBodies=new Map(),remoteHashes={};
 let firestoreUsage={day:'',reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}};
 function publicListingInfoUrl(listingId,address){const url=new URL('https://erichepple7.github.io/hearthstone-offline-crm/open-house.html');url.searchParams.set('listing',String(listingId||''));url.searchParams.set('address',address||'Property');url.searchParams.set('preview','1');return url.href}
 
@@ -40,7 +40,7 @@ async function fetchCloudFile(document){if(document.data)return document.data;if
 async function deleteCloudFile(document){if(!cloudUser||!document?.cloud_file_id)return;const chunks=Number(document.cloud_chunks||0);await Promise.all(Array.from({length:chunks},(_,index)=>cloudFileRef(document.cloud_file_id,index).delete()));if(chunks)noteUse('deletes',chunks,'document delete')}
 async function createSharedDocumentLink(file){if(!cloudUser||!navigator.onLine)throw Error('Connect to the internet and tap Sync before sending this document.');const buffer=new Uint8Array(await file.arrayBuffer());let binary='';for(let start=0;start<buffer.length;start+=32768)binary+=String.fromCharCode(...buffer.subarray(start,start+32768));const base64=btoa(binary),chunkSize=600000,chunks=Math.ceil(base64.length/chunkSize),key=`share-${crypto.randomUUID()}`,expiresAt=new Date(Date.now()+7*86400000).toISOString();for(let index=0;index<chunks;index++)await publicFileRef(key,index).set({data:base64.slice(index*chunkSize,(index+1)*chunkSize),index,mime_type:file.type||'application/octet-stream',filename:file.name||'CRM document',expires_at:expiresAt,shared_document:true});if(chunks)noteUse('writes',chunks,'shared link');const url=new URL('https://erichepple7.github.io/hearthstone-offline-crm/shared-document.html');url.searchParams.set('key',key);url.searchParams.set('chunks',String(chunks));url.searchParams.set('name',file.name||'CRM document');url.searchParams.set('type',file.type||'application/octet-stream');return {url:url.href,expiresAt}}
 async function syncPendingDocumentFiles(){if(cloudFileUploadRunning||!cloudUser||!navigator.onLine||syncBlocked())return;cloudFileUploadRunning=true;try{const current=await read(),uploaded=[];for(const table of ['contact_documents','transaction_documents','listing_documents','task_documents','general_documents'])for(const document of current.tables[table]||[])if(document.data&&!document.cloud_file_id)uploaded.push({table,id:document.id,uploaded:await uploadCloudFile(document,document.data)});if(uploaded.length){await withCrmLock(async()=>{const fresh=await read();for(const item of uploaded){const row=(fresh.tables[item.table]||[]).find(entry=>String(entry.id)===String(item.id));if(row)Object.assign(row,item.uploaded,{_modified_at:new Date().toISOString()})}applyingCloud=true;try{await write(fresh)}finally{applyingCloud=false}});showSyncState('✓ Documents ready','synced');setTimeout(()=>syncFromServer('documents'),0)}}catch(error){console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota'||policy.kind==='rejected')pauseForCloudError(error);else showSyncState('Document sync error','error')}finally{cloudFileUploadRunning=false}}
-async function createDailyBackup(source){if(!cloudUser||!navigator.onLine||syncBlocked())return;const day=localDateKey(),key=`crm-backup-${day}`,last=localStorage.getItem('crm_last_cloud_backup');if(last===day)return;await firebase.firestore().doc(`users/${cloudUser.uid}/crm/${key}`).set({created_at:new Date().toISOString(),state:cloudSafe(source)});noteUse('writes',1,'daily backup');localStorage.setItem('crm_last_cloud_backup',day)}
+async function createDailyBackup(source){if(!cloudUser||!navigator.onLine||syncBlocked())return;const day=localDateKey(),last=localStorage.getItem('crm_last_cloud_backup');if(last===day)return;const pieces=crmSyncLogic.splitCloudState(cloudSafe(source)),hashes={};for(const piece of pieces){hashes[piece.id]=piece.hash;await firebase.firestore().doc(`users/${cloudUser.uid}/crm/bak-${day}-${piece.id}`).set({body:piece.body})}if(pieces.length)noteUse('writes',pieces.length);await firebase.firestore().doc(`users/${cloudUser.uid}/crm/bak-${day}-manifest`).set({format:3,created_at:new Date().toISOString(),chunks:hashes});noteUse('writes',1,'daily backup');localStorage.setItem('crm_last_cloud_backup',day)}
 window.crmCloudFiles={uploadDocument:uploadCloudFile,fetchDocument:fetchCloudFile,deleteDocument:deleteCloudFile,createSharedDocumentLink};
 function syncButton(){let button=document.querySelector('#cloudSyncBtn');if(!button){button=document.createElement('button');button.id='cloudSyncBtn';button.className='btn sync-button';document.querySelector('.avatar')?.before(button)}return button}
 function showSyncState(label,kind=''){const button=syncButton();if(!button)return;button.textContent=label;button.dataset.state=kind;button.disabled=kind==='busy';button.title=statusTitle();button.dataset.reads=String(firestoreUsage.session.reads);button.dataset.writes=String(firestoreUsage.session.writes);button.dataset.todayReads=String(firestoreUsage.reads);button.dataset.todayWrites=String(firestoreUsage.writes);if(cloudUser)button.onclick=()=>syncFromServer('manual')}
@@ -55,6 +55,20 @@ async function refreshCloudUi(){
 }
 function syncStillCurrent(epoch){return epoch===syncEpoch}
 function queueAnotherSync(){cloudSyncQueued=false;setTimeout(()=>syncFromServer('chain'),400)}
+function chunkDoc(id){return firebase.firestore().doc(`users/${cloudUser.uid}/crm/part-${id}`)}
+function chunkRecords(){return [...remoteChunkBodies.entries()].map(([id,body])=>({id,body}))}
+async function ensureChunks(hashes){
+ const next=new Map(),missing=[];
+ for(const [id,hash] of Object.entries(hashes||{})){
+  if(remoteHashes[id]===hash&&remoteChunkBodies.has(id))next.set(id,remoteChunkBodies.get(id));
+  else missing.push(id);
+ }
+ const absent=[];
+ await Promise.all(missing.map(async id=>{const snap=await chunkDoc(id).get();noteUse('reads',1);if(snap.exists&&snap.data())next.set(id,snap.data().body);else absent.push(id)}));
+ const accepted={};
+ for(const [id,hash] of Object.entries(hashes||{}))if(next.has(id))accepted[id]=hash;
+ remoteChunkBodies=next;remoteHashes=accepted;return absent;
+}
 async function receiveCloud(snapshot){
  if(!cloudDocument||!snapshot)return;
  if(snapshot.metadata?.fromCache||snapshot.metadata?.hasPendingWrites)return;
@@ -62,11 +76,12 @@ async function receiveCloud(snapshot){
  lastServerSnapshotAt=Date.now();
  if(syncBlocked())return;
  try{
-  const incoming=crmSyncLogic.normalizeCloud(snapshot.data()||{});
-  const incomingCanonical=crmSyncLogic.canonicalSerialize(crmSyncLogic.cloudPayload(incoming));
   if(!snapshot.exists){showSyncState('Uploading CRM…','busy');setTimeout(()=>syncFromServer('snapshot'),0);return}
-  if(incomingCanonical&&incomingCanonical===lastWrittenCanonical){if(!cloudSyncRunning&&!localStorage.getItem(CLOUD_DIRTY_KEY))showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return}
+  const hashes=snapshot.data()?.chunks||{},incomingCanonical=crmSyncLogic.canonicalSerialize(hashes);
+  if(incomingCanonical&&incomingCanonical===lastPushedHash){if(!cloudSyncRunning&&!localStorage.getItem(CLOUD_DIRTY_KEY))showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return}
   if(cloudSyncRunning){cloudSyncQueued=true;return}
+  await ensureChunks(hashes);
+  const incoming=crmSyncLogic.assembleCloudState(chunkRecords());
   const changed=await withCrmLock(async()=>{
    const reconciled=merge(await read(),incoming);
    applyingCloud=true;
@@ -80,28 +95,74 @@ async function receiveCloud(snapshot){
 }
 async function runSyncBody(epoch){
  const pendingAtStart=localStorage.getItem(CLOUD_DIRTY_KEY);
- let localState=await read(),foldedLegacy=false;
+ let localState=await read(),foldedLegacy=false,foldedV2=false;
  if(legacyDocument&&!localStorage.getItem(LEGACY_IMPORT_KEY)){
-  const legacySnapshot=await legacyDocument.get({source:'server'});
+  const legacySnapshot=await legacyDocument.get();
   noteUse('reads',1,'legacy import');
   if(legacySnapshot.exists)localState=merge(localState,crmSyncLogic.normalizeCloud(legacySnapshot.data()));
   foldedLegacy=true;
  }
+ if(v2Document&&!localStorage.getItem(V2_IMPORT_KEY)){
+  const previous=await v2Document.get();
+  noteUse('reads',1,'previous cloud copy');
+  if(previous.exists)localState=merge(localState,crmSyncLogic.normalizeCloud(previous.data()));
+  foldedV2=true;
+ }
  if(!syncStillCurrent(epoch))return false;
- let wroteCloud=false;
- const serverMerged=await firebase.firestore().runTransaction(async transaction=>{
-  const latestSnapshot=await transaction.get(cloudDocument);
-  noteUse('reads',1);
-  const latest=latestSnapshot.exists?crmSyncLogic.normalizeCloud(latestSnapshot.data()):{tables:{},deleted:{}};
-  const reconciled=merge(copy(localState),latest);
-  const payload=cloudSafe(reconciled);
-  if(crmSyncLogic.cloudPayloadTooLarge(payload))throw Object.assign(new Error('The CRM database is too large to save as one cloud document.'),{code:'invalid-argument',tooBig:true});
-  const canonical=crmSyncLogic.canonicalSerialize(payload);
-  if(!latestSnapshot.exists||crmSyncLogic.needsCloudWrite(reconciled,latest)){transaction.set(cloudDocument,payload);wroteCloud=true;lastWrittenCanonical=canonical}
-  else lastWrittenCanonical=canonical;
-  return reconciled;
- });
- if(wroteCloud)noteUse('writes',1,'crm save');
+ const manifestSnap=await cloudDocument.get();
+ noteUse('reads',1);
+ const freshHashes=manifestSnap.exists?(manifestSnap.data()?.chunks||{}):{};
+ const absent=await ensureChunks(freshHashes);
+ if(!syncStillCurrent(epoch))return false;
+ const reconciled=merge(copy(localState),crmSyncLogic.assembleCloudState(chunkRecords()));
+ const pieces=crmSyncLogic.splitCloudState(cloudSafe(reconciled));
+ const ourHashes=Object.fromEntries(pieces.map(piece=>[piece.id,piece.hash]));
+ const toWrite=pieces.filter(piece=>freshHashes[piece.id]!==piece.hash);
+ const toRemove=[...new Set([...Object.keys(freshHashes).filter(id=>Object.prototype.hasOwnProperty.call(remoteHashes,id)&&!ourHashes[id]),...absent])];
+ let wroteCloud=toWrite.length>0||toRemove.length>0||crmSyncLogic.canonicalSerialize(ourHashes)!==crmSyncLogic.canonicalSerialize(freshHashes);
+ function rememberPieces(nextPieces,nextHashes){remoteChunkBodies=new Map(nextPieces.map(piece=>[piece.id,piece.body]));remoteHashes={...nextHashes};lastPushedHash=crmSyncLogic.canonicalSerialize(nextHashes)}
+ if(!wroteCloud)lastPushedHash=crmSyncLogic.canonicalSerialize(ourHashes);
+ else if(!manifestSnap.exists){
+  for(const piece of pieces){const doc={body:piece.body};if(crmSyncLogic.cloudPayloadTooLarge(doc))throw Object.assign(new Error('One CRM record is too large to save in the cloud.'),{code:'invalid-argument',tooBig:true});await chunkDoc(piece.id).set(doc)}
+  if(pieces.length)noteUse('writes',pieces.length,'crm save');
+  await cloudDocument.set({format:3,chunks:ourHashes});
+  noteUse('writes',1,'crm manifest');
+  rememberPieces(pieces,ourHashes);
+  console.info(`[crm-sync] saved ${pieces.length} cloud parts (${pieces.length} updated). ${usageSentence()}`);
+ }else{
+  let committed=null;
+  await firebase.firestore().runTransaction(async transaction=>{
+   const latest=await transaction.get(cloudDocument);
+   noteUse('reads',1);
+   const base=latest.exists?(latest.data()?.chunks||{}):{};
+   const freshBodies=new Map(remoteChunkBodies);
+   for(const id of new Set([...toWrite.map(piece=>piece.id),...Object.keys(base).filter(id=>base[id]!==freshHashes[id])])){
+    const snap=await transaction.get(chunkDoc(id));
+    noteUse('reads',1);
+    if(snap.exists&&snap.data())freshBodies.set(id,snap.data().body);else freshBodies.delete(id);
+   }
+   const again=merge(copy(localState),crmSyncLogic.assembleCloudState([...freshBodies.entries()].map(([id,body])=>({id,body}))));
+   const nextPieces=crmSyncLogic.splitCloudState(cloudSafe(again));
+   const nextHashes=Object.fromEntries(nextPieces.map(piece=>[piece.id,piece.hash]));
+   let writes=0;
+   for(const piece of nextPieces){
+    if(base[piece.id]===piece.hash)continue;
+    const doc={body:piece.body};
+    if(crmSyncLogic.cloudPayloadTooLarge(doc))throw Object.assign(new Error('One CRM record is too large to save in the cloud.'),{code:'invalid-argument',tooBig:true});
+    transaction.set(chunkDoc(piece.id),doc);writes++;
+   }
+   const next={...base,...nextHashes};
+   for(const id of Object.keys(base))if(!nextHashes[id]&&base[id]===freshHashes[id])delete next[id];
+   for(const id of absent)if(!nextHashes[id])delete next[id];
+   if(crmSyncLogic.canonicalSerialize(next)!==crmSyncLogic.canonicalSerialize(base)){transaction.set(cloudDocument,{format:3,chunks:next});writes++}
+   committed={writes,next,pieces:nextPieces,removed:Object.keys(base).filter(id=>!next[id])};
+  });
+  if(committed?.writes)noteUse('writes',committed.writes,'crm save');
+  for(const id of committed?.removed||[])await chunkDoc(id).delete().catch(()=>{});
+  if(committed?.removed?.length)noteUse('deletes',committed.removed.length);
+  if(committed){rememberPieces(committed.pieces,committed.next);wroteCloud=committed.writes>0;console.info(`[crm-sync] saved ${committed.pieces.length} cloud parts. ${usageSentence()}`)}
+ }
+ const serverMerged=reconciled;
  if(!syncStillCurrent(epoch))return false;
  const outcome=await withCrmLock(async()=>{
   const latestLocal=await read(),merged=merge(copy(serverMerged),latestLocal);
@@ -112,6 +173,7 @@ async function runSyncBody(epoch){
  });
  if(!syncStillCurrent(epoch))return false;
  if(foldedLegacy)localStorage.setItem(LEGACY_IMPORT_KEY,new Date().toISOString());
+ if(foldedV2)localStorage.setItem(V2_IMPORT_KEY,new Date().toISOString());
  if(outcome.followUp){cloudSyncQueued=true;showSyncState('Syncing…','busy')}
  else{localStorage.removeItem(CLOUD_DIRTY_KEY);pauseAttempts={quota:0,rejected:0,transient:0,loop:0};showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');console.info(`[crm-sync] ${usageSentence()}`)}
  if(!syncBlocked()&&(wroteCloud||publicPublishPending||!localStorage.getItem(PUBLIC_PUBLISH_KEY)))await publishPublicListings(outcome.merged);
@@ -164,8 +226,9 @@ await document.ref.update({imported:true,imported_at:firebase.firestore.FieldVal
 function watchOpenHouseSubmissions(){openHouseUnsubscribe?.();openHouseUnsubscribe=firebase.firestore().collection('open_house_submissions').where('imported','==',false).onSnapshot(snapshot=>{noteQuery(snapshot);importOpenHouseSubmissions(snapshot)},onRemoteError)}
 function wireSyncButton(){const button=syncButton();if(!button||!cloudUser)return;button.disabled=false;button.onclick=()=>syncFromServer('manual');if(!button.title)button.title='Check for updates from your other devices'}
 function requestCloudRefresh(){if(!cloudUser||!navigator.onLine||syncBlocked())return;if(!cloudUnsubscribe){resumeListeners();syncFromServer('refresh');return}if(localStorage.getItem(CLOUD_DIRTY_KEY))syncFromServer('refresh')}
-async function connectCloud(user){if(user.email?.toLowerCase()!==CRM_OWNER_EMAIL){await firebase.auth().signOut();alert('This CRM is restricted to the owner’s Google account.');return}const sameSession=cloudUser?.uid===user.uid&&cloudUnsubscribe;cloudUser=user;cloudDocument=firebase.firestore().doc(`users/${user.uid}/crm/main-v2`);legacyDocument=firebase.firestore().doc(`users/${user.uid}/crm/main`);wireSyncButton();if(syncBlocked()){showPausedState();return}if(sameSession)return;showSyncState('Connecting…','busy');try{resumeListeners()}finally{wireSyncButton()}const current=await read();createDailyBackup(current).catch(error=>{console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota'||policy.kind==='rejected')pauseForCloudError(error)});syncPendingDocumentFiles();syncFromServer('connect')}
-async function initializeCloudSync(){if(!window.firebase){installSignInButton();showSyncState('Sync unavailable','error');return}try{firebase.initializeApp(firebaseConfig);try{await firebase.firestore().enablePersistence({synchronizeTabs:true})}catch(error){if(!['failed-precondition','unimplemented'].includes(error.code))console.warn(error)}await firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL);window.dispatchEvent(new CustomEvent('crm:firebase-ready'));console.info(`[crm-sync] ${usageSentence()}`);firebase.auth().onAuthStateChanged(user=>user?connectCloud(user):installSignInButton())}catch(error){console.error(error);installSignInButton();showSyncState('Try sign in again','error')}}
+async function connectCloud(user){if(user.email?.toLowerCase()!==CRM_OWNER_EMAIL){await firebase.auth().signOut();alert('This CRM is restricted to the owner’s Google account.');return}const sameSession=cloudUser?.uid===user.uid&&cloudUnsubscribe;cloudUser=user;v2Document=firebase.firestore().doc(`users/${user.uid}/crm/main-v2`);legacyDocument=firebase.firestore().doc(`users/${user.uid}/crm/main`);cloudDocument=firebase.firestore().doc(`users/${user.uid}/crm/manifest-v3`);wireSyncButton();if(syncBlocked()){showPausedState();return}if(sameSession)return;showSyncState('Connecting…','busy');try{resumeListeners()}finally{wireSyncButton()}const current=await read();createDailyBackup(current).catch(error=>{console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota')pauseForCloudError(error)});syncPendingDocumentFiles();syncFromServer('connect')}
+// Offline records stay in IndexedDB. Firestore multi-tab persistence was crashing the client after a rejected write.
+async function initializeCloudSync(){if(!window.firebase){installSignInButton();showSyncState('Sync unavailable','error');return}try{firebase.initializeApp(firebaseConfig);await firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL);window.dispatchEvent(new CustomEvent('crm:firebase-ready'));console.info(`[crm-sync] ${usageSentence()}`);firebase.auth().onAuthStateChanged(user=>user?connectCloud(user):installSignInButton())}catch(error){console.error(error);installSignInButton();showSyncState('Try sign in again','error')}}
 document.addEventListener('crm:local-write',()=>{if(applyingCloud)return;localStorage.setItem(CLOUD_DIRTY_KEY,new Date().toISOString());if(!cloudDocument)return;clearTimeout(cloudWriteTimer);if(!navigator.onLine){showSyncState('Offline — saved','synced');return}if(syncBlocked()){showPausedState();return}showSyncState('Syncing…','busy');cloudWriteTimer=setTimeout(async()=>{try{if(syncBlocked()){showPausedState();return}if(!navigator.onLine){showSyncState('Offline — saved','synced');return}await syncPendingDocumentFiles();await syncFromServer('edit');if(!syncBlocked())await createDailyBackup(await read())}catch(error){console.error(error);pauseForCloudError(error)}},500)});
 document.addEventListener('crm:document-delete',event=>deleteCloudFile(event.detail).catch(error=>{console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota'||policy.kind==='rejected')pauseForCloudError(error)}));
 window.addEventListener('online',()=>{if(!cloudUser||syncBlocked())return;showSyncState('Reconnecting…','busy');resumeListeners();syncFromServer('online')});

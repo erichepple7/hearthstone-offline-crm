@@ -37,22 +37,20 @@ async function importWebsiteSubmissions(snapshot){
  websiteImportRunning=true;
  try{
   for(const document of snapshot.docs){
-   const local=await read();
-   const result=await firebase.firestore().runTransaction(async transaction=>{
-    const fresh=await transaction.get(document.ref);
-    noteWebsiteRead(1);
-    if(!fresh.exists||fresh.data().imported)return null;
-    const remote=await transaction.get(cloudDocument);
-    noteWebsiteRead(1);
-    const state=merge(copy(local),remote.exists?remote.data():{tables:{},deleted:{}});
-    const result=mergeWebsiteInquiry(state,fresh.data(),document.id);
-    transaction.set(cloudDocument,cloudSafe(result.state));
-    noteWebsiteWrite(1);
-    transaction.update(document.ref,{imported:true,imported_at:firebase.firestore.FieldValue.serverTimestamp(),imported_by:cloudUser.uid,contact_id:result.contactId});
-    noteWebsiteWrite(1);
-    return result;
-   });
-   if(result){applyingCloud=true;try{await write(merge(await read(),result.state))}finally{applyingCloud=false}await refreshCloudUi();if(typeof refreshNotifications==='function')await refreshNotifications();if(typeof toast==='function')toast('New website inquiry received');}
+   const fresh=await document.ref.get();
+   noteWebsiteRead(1);
+   if(!fresh.exists||fresh.data().imported)continue;
+   const result=mergeWebsiteInquiry(await read(),fresh.data(),document.id);
+   localStorage.setItem('crm_cloud_pending_changes',new Date().toISOString());
+   applyingCloud=true;
+   try{await write(result.state)}finally{applyingCloud=false}
+   const synced=typeof syncFromServer==='function'?await syncFromServer('website'):false;
+   if(!synced)return;
+   await document.ref.update({imported:true,imported_at:firebase.firestore.FieldValue.serverTimestamp(),imported_by:cloudUser.uid,contact_id:result.contactId});
+   noteWebsiteWrite(1);
+   if(typeof refreshCloudUi==='function')await refreshCloudUi();
+   if(typeof refreshNotifications==='function')await refreshNotifications();
+   if(typeof toast==='function')toast('New website inquiry received');
   }
  }catch(error){console.error('Website intake:',error);if(window.crmPauseForCloudError)window.crmPauseForCloudError(error);else if(typeof showSyncState==='function')showSyncState('Website lead import pending','error');}
  finally{websiteImportRunning=false;if(websiteImportAgain&&!window.crmSyncBlocked?.()){websiteImportAgain=false;firebase.firestore().collection('website_submissions').where('imported','==',false).get().then(snapshot=>{noteWebsiteRead(Math.max(1,snapshot.size||1));return importWebsiteSubmissions(snapshot)}).catch(error=>{console.error(error);window.crmPauseForCloudError?.(error)})}else websiteImportAgain=false}

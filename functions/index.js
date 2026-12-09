@@ -50,9 +50,35 @@ function cloudDailyBrief(state){
   const text=[`Good morning, Eric.`,`${overdue.length} overdue · ${due.length} due today · ${followUps.length} follow-ups · ${closings.length} closings`,...overdue.map(task=>`OVERDUE: ${task.title} — ${displayDate(task.due_at)} — ${recordUrl('Task',task.id)}`),...due.map(task=>`TODAY: ${task.title} — ${displayDate(task.due_at)} — ${recordUrl('Task',task.id)}`),...followUps.map(contact=>`FOLLOW UP: ${contactName(contact)} — ${recordUrl('Contact',contact.id)}`),...closings.map(item=>`CLOSING: ${item.property} — ${displayDate(item.closing_date)} — ${recordUrl('Transaction',item.id)}`)].join('\n\n');
   return {subject:`CRM Morning Brief — ${new Intl.DateTimeFormat('en-US',{timeZone:CENTRAL_TIME,month:'short',day:'numeric',year:'numeric'}).format(new Date())}`,html,text,counts:{overdue:overdue.length,due:due.length,followUps:followUps.length,closings:closings.length}};
 }
+function applyCloudPiece(state,id,body){
+  if(!body||typeof body!=='object')return;
+  if(id==='meta'){const deleted=body.deleted;Object.assign(state,body);state.tables=state.tables||{};state.deleted={...(state.deleted||{}),...(deleted||{})};return}
+  if(String(id).startsWith('del_')){state.deleted={...(state.deleted||{}),...(body.deleted||{})};return}
+  if(String(id).startsWith('t_')){const rest=id.slice(2),cut=rest.indexOf('__'),table=cut===-1?rest:rest.slice(0,cut);state.tables[table]=[...(state.tables[table]||[]),...(Array.isArray(body)?body:[])]}
+}
+function assembleCloudParts(pieces){
+  const state={tables:{},deleted:{}},slices=new Map();
+  for(const piece of pieces){
+    if(piece.body&&typeof piece.body.__slice==='string'){const list=slices.get(piece.body.__of)||[];list.push(piece.body);slices.set(piece.body.__of,list);continue}
+    applyCloudPiece(state,piece.id,piece.body);
+  }
+  for(const [id,parts] of slices)applyCloudPiece(state,id,JSON.parse(parts.sort((a,b)=>a.__part-b.__part).map(part=>part.__slice).join('')));
+  return state;
+}
+async function readSyncedCrm(db,uid){
+  const manifest=await db.doc(`users/${uid}/crm/manifest-v3`).get();
+  const chunks=manifest.exists?manifest.data()?.chunks||{}:{};
+  const ids=Object.keys(chunks);
+  if(ids.length){
+    const snaps=await db.getAll(...ids.map(id=>db.doc(`users/${uid}/crm/part-${id}`)));
+    return assembleCloudParts(snaps.filter(snap=>snap.exists).map(snap=>({id:snap.id.replace(/^part-/,''),body:snap.data().body})));
+  }
+  const snapshot=await db.doc(`users/${uid}/crm/main-v2`).get();
+  if(!snapshot.exists)throw Error('The synced CRM record was not found.');
+  return snapshot.data();
+}
 exports.sendDailyCrmBrief=onSchedule({region:'us-central1',schedule:'0 7 * * *',timeZone:CENTRAL_TIME,secrets:[GMAIL_APP_PASSWORD],retryCount:2,memory:'256MiB'},async()=>{
   const auth=getAuth(),user=await auth.getUserByEmail(CRM_EMAIL),db=getFirestore(),sentRef=db.doc(`users/${user.uid}/automation/daily-brief-${dateKey()}`),sent=await sentRef.get();if(sent.exists)return;
-  const snapshot=await db.doc(`users/${user.uid}/crm/main-v2`).get();if(!snapshot.exists)throw Error('The synced CRM record was not found.');
-  const brief=cloudDailyBrief(snapshot.data()),transporter=nodemailer.createTransport({service:'gmail',auth:{user:CRM_EMAIL,pass:GMAIL_APP_PASSWORD.value()}});await transporter.sendMail({from:`Eric Hepple CRM <${CRM_EMAIL}>`,to:CRM_EMAIL,subject:brief.subject,text:brief.text,html:brief.html});await sentRef.set({sent_at:new Date().toISOString(),recipient:CRM_EMAIL,...brief.counts});
+  const brief=cloudDailyBrief(await readSyncedCrm(db,user.uid)),transporter=nodemailer.createTransport({service:'gmail',auth:{user:CRM_EMAIL,pass:GMAIL_APP_PASSWORD.value()}});await transporter.sendMail({from:`Eric Hepple CRM <${CRM_EMAIL}>`,to:CRM_EMAIL,subject:brief.subject,text:brief.text,html:brief.html});await sentRef.set({sent_at:new Date().toISOString(),recipient:CRM_EMAIL,...brief.counts});
 });
 exports._test={cloudDailyBrief,dateKey};
