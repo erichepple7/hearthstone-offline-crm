@@ -238,6 +238,14 @@ test('quota errors pause and rejected requests do not retry immediately',()=>{
  assert.ok(transient.retryMs>=5000);
 });
 
+test('cloud hash ignores seed defaults, timestamps, and field order',()=>{
+ const plain=state({tables:{contacts:[{id:1,first_name:'Ada',roles:['Seller','Buyer'],_modified_at:'2026-12-01T00:00:00.000Z'}],tasks:[task({id:7})],transaction_checklist:[{id:3,transaction_id:1,title:'Inspection',due_date:'2026-12-15',status:'open',_modified_at:'2026-12-01T00:00:00.000Z'}]}});
+ const noisy=state({tables:{contacts:[{id:1,first_name:'Ada',roles:['Buyer','Seller'],last_contact:'2026-12-08T00:00:00.000Z',updated_at:'2026-12-09T00:00:00.000Z',_modified_at:'2026-12-09T01:00:00.000Z',contact_name:'Ada'}],tasks:[task({id:7,priority:'Medium',reminder_minutes:0,completed_at:null,reminder_sent_at:null,updated_at:'2026-12-09T02:00:00.000Z'})],transaction_checklist:[{id:3,transaction_id:1,title:'Inspection',due_date:'2026-12-15',status:'open',updated_at:'2026-12-09T03:00:00.000Z',_modified_at:'2026-12-09T04:00:00.000Z'}]}});
+ assert.strictEqual(logic.sameCloudState(plain,noisy),true);
+ const edited=state({tables:{contacts:[{id:1,first_name:'Ada',notes:'Called',roles:['Buyer','Seller']}]}});
+ assert.strictEqual(logic.sameCloudState(plain,edited),false);
+});
+
 test('manifest chunk hashes match the payload that was stored and show a field that differs',()=>{
  const saved=state({tables:{tasks:[task({id:7,title:'Call',priority:'Medium'})]}});
  const payload=logic.cloudPayload(saved);

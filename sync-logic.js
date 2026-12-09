@@ -26,10 +26,27 @@
   if(left>right)return 1;
   return 0;
  }
+ const VOLATILE_FIELDS=['updated_at','last_contact','contact_name','seller_name','co_seller_name','buyer_name','listing_address','dom','background_delivered_at','read_at'];
+ function cloudRecord(row){
+  if(!row||typeof row!=='object'||Array.isArray(row))return row;
+  const value={...row};
+  for(const key of VOLATILE_FIELDS)delete value[key];
+  if(value.priority==='Medium'||value.priority==='')delete value.priority;
+  if(value.reminder_minutes===0||value.reminder_minutes==='0')delete value.reminder_minutes;
+  if(value.completed_at==null)delete value.completed_at;
+  if(value.reminder_sent_at==null)delete value.reminder_sent_at;
+  if(Array.isArray(value.roles))value.roles=[...value.roles].map(String).sort();
+  if(Array.isArray(value.tags))value.tags=[...value.tags].map(String).sort();
+  return value;
+ }
  function cloudPayload(source){
   const value=JSON.parse(JSON.stringify(source||{}));
   value.tables=value.tables||{};
-  for(const table of DOCUMENT_TABLES)value.tables[table]=(value.tables[table]||[]).filter(row=>row&&row.cloud_file_id).map(row=>{const {data,...rest}=row;return rest});
+  for(const table of DOCUMENT_TABLES)value.tables[table]=(value.tables[table]||[]).filter(row=>row&&row.cloud_file_id).map(row=>{const {data,...rest}=row;return cloudRecord(rest)});
+  for(const table of Object.keys(value.tables)){
+   if(!Array.isArray(value.tables[table])||DOCUMENT_TABLES.includes(table))continue;
+   value.tables[table]=value.tables[table].map(cloudRecord);
+  }
   // Row order is not part of the CRM. Two devices that saved the same
   // records in a different order must not keep rewriting the cloud copy.
   for(const table of Object.keys(value.tables)){
@@ -67,9 +84,20 @@
   for(let start=0,part=0;start<json.length;start+=100000,part++)parts.push({id:`${id}__s${part}`,body:{__slice:json.slice(start,start+100000),__part:part,__of:id}});
   return parts;
  }
+ function withoutClocks(value){
+  if(Array.isArray(value))return value.map(withoutClocks);
+  if(!value||typeof value!=='object')return value;
+  const out={};
+  for(const key of Object.keys(value)){
+   if(key==='_modified_at'||key==='updated_at')continue;
+   out[key]=withoutClocks(value[key]);
+  }
+  return out;
+ }
  function packBody(id,body){
-  if(chunkDocumentBytes(body)<=CLOUD_CHUNK_BYTES)return [{id,body,hash:shortHash(body)}];
-  return sliceBody(id,body).map(piece=>({...piece,hash:shortHash(piece.body)}));
+  const hash=shortHash(withoutClocks(body));
+  if(chunkDocumentBytes(body)<=CLOUD_CHUNK_BYTES)return [{id,body,hash}];
+  return sliceBody(id,body).map(piece=>({...piece,hash:shortHash(withoutClocks(piece.body))}));
  }
  function splitRows(table,rows){
   const base=`t_${table}`;
@@ -209,6 +237,7 @@
  function needsCloudWrite(localState,remoteState){
   return canonicalSerialize(cloudPayload(localState))!==canonicalSerialize(cloudPayload(remoteState||{}));
  }
+ function sameCloudState(a,b){return canonicalSerialize(withoutClocks(cloudPayload(a)))===canonicalSerialize(withoutClocks(cloudPayload(b)))}
  function taskIdentityKey(task){
   if(!task)return '';
   const parts=[Number(task.contact_id||0),Number(task.transaction_id||0),Number(task.listing_id||0),Number(task.action_plan_id||0),String(task.automation_key||'')];
@@ -319,7 +348,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);
