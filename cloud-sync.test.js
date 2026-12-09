@@ -203,5 +203,25 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   assert.strictEqual(logic.manifestChunkDiff(harness.disk.value,chunks).matches,true);
   assert.strictEqual(harness.context.localStorage.getItem('crm_cloud_pending_changes'),null);
  });
+ await test('a manual last contact edit uploads and round-trips with updated_at and listing address',async()=>{
+  const harness=seededCrm();
+  const contact=harness.disk.value.tables.contacts[0];
+  contact.last_contact='2026-12-06';
+  contact.updated_at='2026-12-06T15:00:00.000Z';
+  contact._modified_at='2026-12-06T15:00:00.000Z';
+  harness.disk.value.tables.tasks.push({id:21,title:'Send flyer',contact_id:contact.id,status:'open',listing_address:'18 Pine Street',created_at:'2026-12-01T00:00:00.000Z',_modified_at:'2026-12-06T15:00:00.000Z',updated_at:'2026-12-06T15:00:00.000Z'});
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await untilSettled(harness);
+  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(harness.counts.writes>0);
+  const stored=JSON.stringify([...harness.docs.values()]);
+  assert.ok(stored.includes('2026-12-06'),stored);
+  assert.ok(stored.includes('2026-12-06T15:00:00.000Z'),stored);
+  assert.ok(stored.includes('18 Pine Street'),stored);
+  const again=logic.assembleCloudState([...harness.docs.entries()].filter(([path])=>path.includes('/crm/part-')).map(([path,doc])=>({id:path.split('part-')[1],body:doc.body})));
+  assert.strictEqual(again.tables.contacts.find(item=>item.id===contact.id).last_contact,'2026-12-06');
+  assert.strictEqual(again.tables.contacts.find(item=>item.id===contact.id).updated_at,'2026-12-06T15:00:00.000Z');
+  assert.strictEqual(again.tables.tasks.find(item=>item.id===21).listing_address,'18 Pine Street');
+ });
  console.log('all cloud sync tests passed');
 })().catch(error=>{console.error(error);process.exit(1)});
