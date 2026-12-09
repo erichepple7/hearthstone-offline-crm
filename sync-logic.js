@@ -70,8 +70,7 @@
  }
  const FIRESTORE_SAFE_BYTES=1000000;
  const CLOUD_CHUNK_BYTES=700000;
- function shortHash(value){
-  const text=canonicalSerialize(hashView(value));
+ function digest(text){
   let h1=2166136261,h2=5381,h3=0;
   for(let i=0;i<text.length;i++){
    const code=text.charCodeAt(i);
@@ -81,6 +80,8 @@
   }
   return (h1>>>0).toString(16)+(h2>>>0).toString(16)+(h3>>>0).toString(16);
  }
+ function shortHash(value){return digest(canonicalSerialize(hashView(value)))}
+ function legacyShortHash(value){return digest(canonicalSerialize(value))}
  function chunkDocumentBytes(body){return utf8Length({body})}
  function bucketIndex(id,count){
   let hash=2166136261;
@@ -346,7 +347,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);

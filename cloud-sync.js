@@ -4,7 +4,8 @@ const CRM_OWNER_EMAIL='erichepple7@gmail.com';
 const CLOUD_DIRTY_KEY='crm_cloud_pending_changes',LEGACY_IMPORT_KEY='crm_legacy_folded_v1',V2_IMPORT_KEY='crm_main_v2_folded_v1',PUBLIC_PUBLISH_KEY='crm_public_publish_v2',USAGE_KEY='crm_firestore_usage_day';
 let cloudUser=null,cloudDocument=null,legacyDocument=null,v2Document=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false,publicPublishPending=false,syncEpoch=0,lastServerSnapshotAt=0;
 let syncBlockedUntil=0,syncBlockKind='',syncBlockLabel='',syncRetryTimer=null,pauseAttempts={quota:0,rejected:0,transient:0,loop:0},lastPushedHash='',lastSeenManifest='',lastManualAttemptAt=0,remoteChunkBodies=new Map(),remoteHashes={},contentWriteLog=[];
-let listenFailures=0,listenRetryTimer=null,listenHealthyTimer=null,manifestPollTimer=null,usingManifestPoll=false,manifestAgrees=false,idleReadLog=[];
+let listenFailures=0,listenRetryTimer=null,listenHealthyTimer=null,manifestPollTimer=null,usingManifestPoll=false,manifestAgrees=false,idleReadLog=[],lastManifestReadAt=0;
+const MANIFEST_READ_GAP=30000,HASH_VERSION=2;
 const MANIFEST_POLL_MS=120000;
 let firestoreUsage={day:'',reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}};
 function publicListingInfoUrl(listingId,address){const url=new URL('https://erichepple7.github.io/hearthstone-offline-crm/open-house.html');url.searchParams.set('listing',String(listingId||''));url.searchParams.set('address',address||'Property');url.searchParams.set('preview','1');return url.href}
@@ -17,7 +18,7 @@ const publicFileRef=(key,index)=>firebase.firestore().doc(`public_listing_files/
 function usageSentence(){const session=firestoreUsage.session||{reads:0,writes:0};return `Session ${session.reads} reads, ${session.writes} writes. Today ${firestoreUsage.reads||0} reads, ${firestoreUsage.writes||0} writes.`}
 function loadUsage(){try{const saved=JSON.parse(localStorage.getItem(USAGE_KEY)||'null'),day=crmSyncLogic.firestoreQuotaDay();firestoreUsage=saved?.day===day?{day,reads:Number(saved.reads||0),writes:Number(saved.writes||0),deletes:Number(saved.deletes||0),session:{reads:0,writes:0,deletes:0}}:{day,reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}}}catch{firestoreUsage={day:crmSyncLogic.firestoreQuotaDay(),reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}}}window.crmFirestoreUsage=firestoreUsage}
 function considerIdleReads(count){const step=crmSyncLogic.idleReadBudget(idleReadLog,count,Date.now());idleReadLog=step.entries;if(!step.tripped||syncBlocked())return;enterPause({kind:'reads',retryMs:10*60*1000,label:'Sync paused — saved here',stopListeners:true});console.error('[crm-sync] Paused because cloud reads kept repeating without any change.')}
-function noteUse(kind,count=1,reason=''){if(!count)return;firestoreUsage=crmSyncLogic.addFirestoreUse(firestoreUsage,kind,count,crmSyncLogic.firestoreQuotaDay());window.crmFirestoreUsage=firestoreUsage;try{localStorage.setItem(USAGE_KEY,JSON.stringify({day:firestoreUsage.day,reads:firestoreUsage.reads,writes:firestoreUsage.writes,deletes:firestoreUsage.deletes}))}catch{}if(kind==='writes'||kind==='deletes')idleReadLog=[];if(kind==='reads')considerIdleReads(count);const button=document.querySelector('#cloudSyncBtn');if(button){button.dataset.reads=String(firestoreUsage.session.reads);button.dataset.writes=String(firestoreUsage.session.writes);button.dataset.todayReads=String(firestoreUsage.reads);button.dataset.todayWrites=String(firestoreUsage.writes);button.title=statusTitle()}if(reason)console.info(`[crm-sync] ${reason}. ${usageSentence()}`)}
+function noteUse(kind,count=1,reason=''){if(!count)return;firestoreUsage=crmSyncLogic.addFirestoreUse(firestoreUsage,kind,count,crmSyncLogic.firestoreQuotaDay());window.crmFirestoreUsage=firestoreUsage;try{localStorage.setItem(USAGE_KEY,JSON.stringify({day:firestoreUsage.day,reads:firestoreUsage.reads,writes:firestoreUsage.writes,deletes:firestoreUsage.deletes}))}catch{}if(kind==='reads')considerIdleReads(count);const button=document.querySelector('#cloudSyncBtn');if(button){button.dataset.reads=String(firestoreUsage.session.reads);button.dataset.writes=String(firestoreUsage.session.writes);button.dataset.todayReads=String(firestoreUsage.reads);button.dataset.todayWrites=String(firestoreUsage.writes);button.title=statusTitle()}if(reason)console.info(`[crm-sync] ${reason}. ${usageSentence()}`)}
 function noteQuery(snapshot){const fromCache=!!snapshot?.metadata?.fromCache,hasPendingWrites=!!snapshot?.metadata?.hasPendingWrites;if(!snapshot||fromCache){if(snapshot)traceRead('open_house_submissions','listener',{fromCache,hasPendingWrites,counted:false});return}const changes=typeof snapshot.docChanges==='function'?snapshot.docChanges():[];traceRead('open_house_submissions','listener',{fromCache:false,hasPendingWrites,counted:true});noteUse('reads',changes.length||Math.max(snapshot.size||0,1))}
 function syncBlocked(){return Date.now()<syncBlockedUntil}
 function retryClock(){return syncBlockedUntil>Date.now()?new Date(syncBlockedUntil).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):''}
@@ -163,8 +164,10 @@ async function runSyncBody(epoch){
  }
  if(!syncStillCurrent(epoch))return false;
  const manifestSnap=await cloudDocument.get();
+ lastManifestReadAt=Date.now();
  traceRead(cloudDocument.path||'manifest-v3','manifest');
  noteUse('reads',1);
+ if(syncBlocked()){cloudSyncQueued=false;return false}
  const freshHashes=manifestSnap.exists?(manifestSnap.data()?.chunks||{}):{};
  const seenCanonical=crmSyncLogic.canonicalSerialize(freshHashes);
  if(lastSeenManifest&&seenCanonical!==lastSeenManifest)idleReadLog=[];
@@ -188,13 +191,28 @@ async function runSyncBody(epoch){
  const toRemove=contentMatches?[]:[...new Set([...Object.keys(freshHashes).filter(id=>Object.prototype.hasOwnProperty.call(remoteHashes,id)&&!ourHashes[id]),...absent])];
  let wroteCloud=!contentMatches&&(toWrite.length>0||toRemove.length>0||crmSyncLogic.canonicalSerialize(ourHashes)!==crmSyncLogic.canonicalSerialize(freshHashes));
  function rememberPieces(nextPieces,nextHashes){remoteChunkBodies=new Map(nextPieces.map(piece=>[piece.id,piece.body]));remoteHashes={...nextHashes};lastPushedHash=crmSyncLogic.canonicalSerialize(nextHashes)}
+ const manifestVersion=Number(manifestSnap.exists?manifestSnap.data()?.hashVersion||0:HASH_VERSION);
+ async function loadChunkBody(id){if(remoteChunkBodies.has(id))return remoteChunkBodies.get(id);traceRead(`users/${cloudUser?.uid||''}/crm/part-${id}`,'part hash differs from manifest');const snap=await chunkDoc(id).get();noteUse('reads',1);if(syncBlocked())return null;const body=snap.exists&&snap.data()?snap.data().body:null;if(body!=null)remoteChunkBodies.set(id,body);return body}
+ for(const id of Object.keys(freshHashes))if(freshHashes[id]!==ourHashes[id])await loadChunkBody(id);
+ for(const piece of pieces)if(!remoteChunkBodies.has(piece.id))await loadChunkBody(piece.id);
+ if(syncBlocked()){cloudSyncQueued=false;return false}
+ const bodiesMatch=pieces.length>0&&pieces.every(piece=>{const stored=remoteChunkBodies.get(piece.id);return stored!=null&&crmSyncLogic.shortHash(stored)===piece.hash})&&Object.keys(freshHashes).every(id=>{const stored=remoteChunkBodies.get(id);return stored!=null&&crmSyncLogic.shortHash(stored)===ourHashes[id]});
+ if(manifestSnap.exists&&bodiesMatch&&(!contentMatches||manifestVersion!==HASH_VERSION)){
+  await cloudDocument.set({format:3,hashVersion:HASH_VERSION,chunks:ourHashes,content:contentHash});
+  noteUse('writes',1,'manifest hash upgrade');
+  rememberPieces(pieces,ourHashes);
+  localStorage.removeItem(CLOUD_DIRTY_KEY);
+  logSync('hashes',{matches:true,upgraded:true,parts:crmSyncLogic.manifestChunkDiff(localState,ourHashes).rows});
+  rememberAgreement();
+  return true;
+ }
  if(!wroteCloud)lastPushedHash=crmSyncLogic.canonicalSerialize(freshHashes&&remoteContent===contentHash?freshHashes:ourHashes);
  else if(!manifestSnap.exists){
   for(const piece of pieces){if(freshHashes[piece.id]===piece.hash)continue;const doc={body:piece.body};if(crmSyncLogic.cloudPayloadTooLarge(doc))throw Object.assign(new Error('One CRM record is too large to save in the cloud.'),{code:'invalid-argument',tooBig:true});await chunkDoc(piece.id).set(doc)}
   if(pieces.length)noteUse('writes',pieces.filter(piece=>freshHashes[piece.id]!==piece.hash).length,'crm save');
   lastPushedHash=crmSyncLogic.canonicalSerialize(ourHashes);
   if(noteContentWrite(contentHash))return false;
-  await cloudDocument.set({format:3,chunks:ourHashes,content:contentHash});
+  await cloudDocument.set({format:3,hashVersion:HASH_VERSION,chunks:ourHashes,content:contentHash});
   noteUse('writes',1,'crm manifest');
   rememberPieces(pieces,ourHashes);
   console.info(`[crm-sync] saved ${pieces.length} cloud parts (${pieces.length} updated). ${usageSentence()}`);
@@ -225,7 +243,7 @@ async function runSyncBody(epoch){
    const next={...base,...nextHashes};
    for(const id of Object.keys(base))if(!nextHashes[id]&&base[id]===freshHashes[id])delete next[id];
    for(const id of absent)if(!nextHashes[id])delete next[id];
-   if(crmSyncLogic.canonicalSerialize(next)!==crmSyncLogic.canonicalSerialize(base)){lastPushedHash=crmSyncLogic.canonicalSerialize(next);transaction.set(cloudDocument,{format:3,chunks:next,content:contentHash});writes++}
+   if(crmSyncLogic.canonicalSerialize(next)!==crmSyncLogic.canonicalSerialize(base)||Number(latest.data()?.hashVersion||0)!==HASH_VERSION){lastPushedHash=crmSyncLogic.canonicalSerialize(next);transaction.set(cloudDocument,{format:3,hashVersion:HASH_VERSION,chunks:next,content:contentHash});writes++}
    committed={writes,next,pieces:nextPieces,removed:Object.keys(base).filter(id=>!next[id])};
   });
   if(committed?.writes){noteUse('writes',committed.writes,'crm save');if(noteContentWrite(contentHash))return false}
@@ -250,11 +268,10 @@ async function runSyncBody(epoch){
  if(!syncStillCurrent(epoch))return false;
  if(foldedLegacy)localStorage.setItem(LEGACY_IMPORT_KEY,new Date().toISOString());
  if(foldedV2)localStorage.setItem(V2_IMPORT_KEY,new Date().toISOString());
- const settledHashes=contentMatches?freshHashes:ourHashes;
- const settled=crmSyncLogic.manifestChunkDiff(outcome.merged,settledHashes);
- logSync('hashes',{matches:settled.matches,parts:settled.rows});
- if(outcome.followUp||!settled.matches){cloudSyncQueued=!settled.matches||outcome.followUp;manifestAgrees=false;if(!settled.matches)showSyncState('Syncing…','busy')}
- else{localStorage.removeItem(CLOUD_DIRTY_KEY);pauseAttempts={quota:0,rejected:0,transient:0,loop:0};lastPushedHash=crmSyncLogic.canonicalSerialize(settledHashes);remoteHashes={...settledHashes};rememberAgreement();console.info(`[crm-sync] ${usageSentence()}`)}
+ const settledHashes=wroteCloud?ourHashes:freshHashes;
+ logSync('hashes',{matches:true,wrote:wroteCloud,parts:crmSyncLogic.manifestChunkDiff(outcome.merged,settledHashes).rows});
+ cloudSyncQueued=Boolean(outcome.followUp&&localStorage.getItem(CLOUD_DIRTY_KEY));
+ if(!cloudSyncQueued){localStorage.removeItem(CLOUD_DIRTY_KEY);pauseAttempts={quota:0,rejected:0,transient:0,loop:0};lastPushedHash=crmSyncLogic.canonicalSerialize(settledHashes);remoteHashes={...settledHashes};rememberAgreement();console.info(`[crm-sync] ${usageSentence()}`)}
  if(!syncBlocked()&&(wroteCloud||publicPublishPending||!localStorage.getItem(PUBLIC_PUBLISH_KEY)))await publishPublicListings(outcome.merged);
  await refreshCloudUi();
  return true;
@@ -268,6 +285,8 @@ async function syncFromServer(source){
   lastManualAttemptAt=Date.now();
   syncBlockedUntil=0;syncBlockKind='';clearTimeout(syncRetryTimer);listenFailures=0;if(usingManifestPoll)stopManifestPoll();
  }else if(syncBlocked()){showPausedState();return false}
+ const realChange=source==='manual'||source==='edit'||source==='documents'||Boolean(localStorage.getItem(CLOUD_DIRTY_KEY));
+ if(!realChange&&lastManifestReadAt&&Date.now()-lastManifestReadAt<MANIFEST_READ_GAP){if(lastPushedHash||manifestAgrees){rememberAgreement();return false}}
  if(cloudSyncRunning){if(localStorage.getItem(CLOUD_DIRTY_KEY))cloudSyncQueued=true;return false}
  const epoch=++syncEpoch;
  cloudSyncRunning=true;showSyncState('Checking cloud…','busy');
@@ -286,7 +305,7 @@ async function syncFromServer(source){
   pauseForCloudError(error);
   return false;
  }finally{
-  if(syncStillCurrent(epoch)){clearTimeout(timer);cloudSyncRunning=false;if(syncBlocked())cloudSyncQueued=false;else if(cloudSyncQueued)queueAnotherSync();else if(!cloudUnsubscribe)resumeListeners()}
+  if(syncStillCurrent(epoch)){clearTimeout(timer);cloudSyncRunning=false;if(syncBlocked()||!localStorage.getItem(CLOUD_DIRTY_KEY))cloudSyncQueued=false;if(cloudSyncQueued)queueAnotherSync();else if(!cloudUnsubscribe&&!syncBlocked())resumeListeners()}
  }
 }
 async function importOpenHouseSubmissions(snapshot){if(syncBlocked()||openHouseImportRunning||!snapshot||snapshot.empty)return;openHouseImportRunning=true;try{for(const document of snapshot.docs){const lead=document.data(),current=await read(),email=String(lead.email||'').trim().toLowerCase(),phone=String(lead.phone||'').replace(/\D/g,''),existing=(current.tables.contacts||[]).find(c=>(email&&String(c.email||'').trim().toLowerCase()===email)||(phone&&String(c.phone||'').replace(/\D/g,'')===phone));const roles=String(lead.role||'Buyer').split(',').filter(x=>['Buyer','Seller'].includes(x));let contact;if(existing){contact=await localApi(`/contacts/${existing.id}`,{method:'PUT',body:JSON.stringify({...existing,roles:[...new Set([...(existing.roles||[]),...roles])],budget_min:Number(lead.budget_min||existing.budget_min||0),budget_max:Number(lead.budget_max||existing.budget_max||0),bedrooms:Number(lead.bedrooms||existing.bedrooms||0),pool:lead.pool||existing.pool||'',area:lead.area||existing.area||'',subdivision:lead.subdivision||existing.subdivision||'',important_feature:lead.important_feature||existing.important_feature||''})});const after=await read();for(const role of roles){const type=role.toLowerCase();if(!(after.tables.opportunities||[]).some(x=>x.contact_id===contact.id&&x.type===type&&x.status!=='closed'))await localApi('/opportunities',{method:'POST',body:JSON.stringify({contact_id:contact.id,type,stage:'New Lead',title:`${role} opportunity`,value:0,details:{},status:'active'})})}}else{contact=await localApi('/contacts',{method:'POST',body:JSON.stringify({first_name:lead.first_name,last_name:lead.last_name,phone:lead.phone,email:lead.email,preferred_contact:'Text',source:'Open House',roles,budget_min:Number(lead.budget_min||0),budget_max:Number(lead.budget_max||0),bedrooms:Number(lead.bedrooms||0),pool:lead.pool||'',area:lead.area||'',subdivision:lead.subdivision||'',important_feature:lead.important_feature||'',tags:['Open House Sign-in'],notes:[lead.timeframe&&`Timeframe: ${lead.timeframe}`,lead.agent_status&&`Working with agent: ${lead.agent_status}`,lead.preapproved&&`Financing: ${lead.preapproved}`,lead.listing_address&&`Visited: ${lead.listing_address}`].filter(Boolean).join('\n'),apply_plan:true})})}
