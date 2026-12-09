@@ -1,7 +1,10 @@
 // Transaction party improvements: complete buyer choices, first-name sorting, and co-buyers.
 const openFormBeforeTransactionBuyerEnhancements=openForm;
 openForm=async(table,defaults={},editId=null)=>{
-  if(table==='transactions')await load('contacts','opportunities');
+  if(table==='transactions'){
+    await api('/contacts/reconcile-pipelines',{method:'POST',body:'{}'});
+    await load('contacts','opportunities');
+  }
   return openFormBeforeTransactionBuyerEnhancements(table,defaults,editId)
 };
 
@@ -16,7 +19,9 @@ api=async(path,options={})=>{
   for(const key of ['buyer_id','co_buyer_id','seller_id','co_seller_id','listing_id']){
     if(Object.prototype.hasOwnProperty.call(payload,key))payload[key]=payload[key]?Number(payload[key]):null;
   }
-  return apiBeforeTransactionBuyerEnhancements(path,{...options,body:JSON.stringify(payload)})
+  const result=await apiBeforeTransactionBuyerEnhancements(path,{...options,body:JSON.stringify(payload)});
+  await api('/contacts/reconcile-pipelines',{method:'POST',body:'{}'});
+  return result
 };
 
 const showTransactionRecordBeforeCoBuyer=showTransactionRecord;
