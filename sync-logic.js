@@ -33,13 +33,109 @@
   // Row order is not part of the CRM. Two devices that saved the same
   // records in a different order must not keep rewriting the cloud copy.
   for(const table of Object.keys(value.tables)){
-   if(Array.isArray(value.tables[table]))value.tables[table]=value.tables[table].slice().sort(compareRowIds);
+   if(!Array.isArray(value.tables[table]))continue;
+   value.tables[table]=value.tables[table].slice().sort(compareRowIds);
+   if(!value.tables[table].length)delete value.tables[table];
   }
+  if(value.deleted&&!Object.keys(value.deleted).length)delete value.deleted;
+  if(value.task_deletions&&!Object.keys(value.task_deletions).length)delete value.task_deletions;
   delete value.device_id;
   delete value.modified_at;
   return value;
  }
  const FIRESTORE_SAFE_BYTES=1000000;
+ const CLOUD_CHUNK_BYTES=700000;
+ function shortHash(value){
+  const text=canonicalSerialize(value);
+  let h1=2166136261,h2=5381,h3=0;
+  for(let i=0;i<text.length;i++){
+   const code=text.charCodeAt(i);
+   h1=Math.imul(h1^code,16777619);
+   h2=(Math.imul(h2,33)^code)>>>0;
+   h3=(h3+code*(i+1))>>>0;
+  }
+  return (h1>>>0).toString(16)+(h2>>>0).toString(16)+(h3>>>0).toString(16);
+ }
+ function chunkDocumentBytes(body){return utf8Length({body})}
+ function bucketIndex(id,count){
+  let hash=2166136261;
+  for(const character of String(id??'')){hash^=character.charCodeAt(0);hash=Math.imul(hash,16777619)}
+  return (hash>>>0)%count;
+ }
+ function sliceBody(id,body){
+  const json=JSON.stringify(body),parts=[];
+  for(let start=0,part=0;start<json.length;start+=100000,part++)parts.push({id:`${id}__s${part}`,body:{__slice:json.slice(start,start+100000),__part:part,__of:id}});
+  return parts;
+ }
+ function packBody(id,body){
+  if(chunkDocumentBytes(body)<=CLOUD_CHUNK_BYTES)return [{id,body,hash:shortHash(body)}];
+  return sliceBody(id,body).map(piece=>({...piece,hash:shortHash(piece.body)}));
+ }
+ function splitRows(table,rows){
+  const base=`t_${table}`;
+  if(!rows.length)return [];
+  if(chunkDocumentBytes(rows)<=CLOUD_CHUNK_BYTES)return packBody(base,rows);
+  for(const count of [4,8,16,32,64,128,256]){
+   const groups=Array.from({length:count},()=>[]);
+   for(const row of rows)groups[bucketIndex(row&&row.id,count)].push(row);
+   if(groups.every(group=>chunkDocumentBytes(group)<=CLOUD_CHUNK_BYTES))return groups.flatMap((group,index)=>group.length?packBody(`${base}__${count}_${index}`,group):[]);
+  }
+  return rows.flatMap(row=>packBody(`${base}__row_${String(row&&row.id!=null?row.id:'row').replace(/[^A-Za-z0-9_-]/g,'_').slice(0,80)}`,[row]));
+ }
+ function splitCloudState(payload){
+  const source=payload||{},tables=source.tables||{},pieces=[];
+  for(const table of Object.keys(tables).sort())pieces.push(...splitRows(table,Array.isArray(tables[table])?tables[table]:[]));
+  const meta={};
+  for(const key of Object.keys(source).sort())if(key!=='tables')meta[key]=source[key];
+  if(!Object.keys(meta).length)return pieces;
+  if(chunkDocumentBytes(meta)<=CLOUD_CHUNK_BYTES)return pieces.concat(packBody('meta',meta));
+  const deleted=meta.deleted||{},rest={...meta};
+  delete rest.deleted;
+  if(Object.keys(rest).length)pieces.push(...packBody('meta',rest));
+  for(const table of Object.keys(deleted).sort())pieces.push(...packBody(`del_${table}`,{deleted:{[table]:deleted[table]}}));
+  return pieces;
+ }
+ function tableNameFromChunkId(id){
+  const rest=String(id||'').slice(2),cut=rest.indexOf('__');
+  return cut===-1?rest:rest.slice(0,cut);
+ }
+ function applyCloudPiece(state,id,body){
+  if(!body||typeof body!=='object')return;
+  if(id==='meta'){
+   const deleted=body.deleted;
+   Object.assign(state,body);
+   state.tables=state.tables||{};
+   state.deleted={...(state.deleted||{}),...(deleted||{})};
+   if(deleted)state.deleted=Object.assign(state.deleted,deleted);
+   return;
+  }
+  if(String(id).startsWith('del_')){state.deleted={...(state.deleted||{}),...(body.deleted||{})};return}
+  if(String(id).startsWith('t_')){
+   const table=tableNameFromChunkId(id);
+   state.tables[table]=[...(state.tables[table]||[]),...(Array.isArray(body)?body:[])];
+  }
+ }
+ function assembleCloudState(pieces){
+  const state={tables:{},deleted:{}},slices=new Map();
+  for(const piece of pieces||[]){
+   const body=piece&&piece.body;
+   if(body&&typeof body.__slice==='string'){
+    const key=body.__of||String(piece.id).replace(/__s\d+$/,'');
+    const list=slices.get(key)||[];
+    list.push(body);
+    slices.set(key,list);
+    continue;
+   }
+   applyCloudPiece(state,piece.id,body);
+  }
+  for(const [id,parts] of slices){
+   const json=parts.sort((a,b)=>a.__part-b.__part).map(part=>part.__slice).join('');
+   applyCloudPiece(state,id,JSON.parse(json));
+  }
+  for(const table of Object.keys(state.tables))state.tables[table].sort(compareRowIds);
+  if(!Object.keys(state.deleted).length)delete state.deleted;
+  return state;
+ }
  function utf8Length(value){
   const text=typeof value==='string'?value:JSON.stringify(value??null);
   if(typeof TextEncoder!=='undefined')return new TextEncoder().encode(text).length;
@@ -202,7 +298,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,FIRESTORE_SAFE_BYTES};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);
