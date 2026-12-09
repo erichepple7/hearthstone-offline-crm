@@ -32,6 +32,8 @@
   for(const table of DOCUMENT_TABLES)value.tables[table]=(value.tables[table]||[]).filter(row=>row&&row.cloud_file_id).map(row=>{const {data,...rest}=row;return rest});
   // Row order is not part of the CRM. Two devices that saved the same
   // records in a different order must not keep rewriting the cloud copy.
+  // Every other stored field stays in the upload, including last_contact,
+  // updated_at, and names that were typed or imported.
   for(const table of Object.keys(value.tables)){
    if(!Array.isArray(value.tables[table]))continue;
    value.tables[table]=value.tables[table].slice().sort(compareRowIds);
@@ -43,10 +45,33 @@
   delete value.modified_at;
   return value;
  }
+ function hashView(value){
+  if(Array.isArray(value))return value.map(hashView);
+  if(!value||typeof value!=='object')return value;
+  const out={};
+  for(const key of Object.keys(value)){
+   if(key==='updated_at'||key==='_modified_at'||key==='device_id'||key==='modified_at')continue;
+   if(key==='priority'&&(value[key]==='Medium'||value[key]===''))continue;
+   if(key==='reminder_minutes'&&(value[key]===0||value[key]==='0'))continue;
+   if((key==='completed_at'||key==='reminder_sent_at')&&value[key]==null)continue;
+   if(key==='data'&&value.cloud_file_id)continue;
+   let child=value[key];
+   if((key==='roles'||key==='tags')&&Array.isArray(child))child=[...child].map(String).sort();
+   out[key]=hashView(child);
+  }
+  if(out.tables){
+   for(const table of Object.keys(out.tables)){
+    if(!Array.isArray(out.tables[table]))continue;
+    out.tables[table]=out.tables[table].slice().sort(compareRowIds);
+    if(!out.tables[table].length)delete out.tables[table];
+   }
+  }
+  return out;
+ }
  const FIRESTORE_SAFE_BYTES=1000000;
  const CLOUD_CHUNK_BYTES=700000;
  function shortHash(value){
-  const text=canonicalSerialize(value);
+  const text=canonicalSerialize(hashView(value));
   let h1=2166136261,h2=5381,h3=0;
   for(let i=0;i<text.length;i++){
    const code=text.charCodeAt(i);
@@ -68,7 +93,8 @@
   return parts;
  }
  function packBody(id,body){
-  if(chunkDocumentBytes(body)<=CLOUD_CHUNK_BYTES)return [{id,body,hash:shortHash(body)}];
+  const hash=shortHash(body);
+  if(chunkDocumentBytes(body)<=CLOUD_CHUNK_BYTES)return [{id,body,hash}];
   return sliceBody(id,body).map(piece=>({...piece,hash:shortHash(piece.body)}));
  }
  function splitRows(table,rows){
@@ -207,8 +233,9 @@
   return {rows,matches:rows.every(row=>row.same)};
  }
  function needsCloudWrite(localState,remoteState){
-  return canonicalSerialize(cloudPayload(localState))!==canonicalSerialize(cloudPayload(remoteState||{}));
+  return shortHash(cloudPayload(localState))!==shortHash(cloudPayload(remoteState||{}));
  }
+ function sameCloudState(a,b){return shortHash(cloudPayload(a))===shortHash(cloudPayload(b))}
  function taskIdentityKey(task){
   if(!task)return '';
   const parts=[Number(task.contact_id||0),Number(task.transaction_id||0),Number(task.listing_id||0),Number(task.action_plan_id||0),String(task.automation_key||'')];
@@ -319,7 +346,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);

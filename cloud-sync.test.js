@@ -38,14 +38,14 @@ function boot(diskState,options={}){
   }},
   auth(){return {setPersistence:async()=>{},signOut:async()=>{},onAuthStateChanged(){},GoogleAuthProvider:class{setCustomParameters(){}}}}
  };
- const windowTarget=eventTarget();
- const context={console,URL,URLSearchParams,crypto,TextEncoder,Intl,structuredClone,Date:Clock,setTimeout(fn,ms){const id=++timerSeq;arm(id,now+Number(ms||0),fn);return id},clearTimeout:clearTimer,setInterval(fn,ms){const id=++timerSeq,record={cancelled:false};intervals.set(id,record);const schedule=()=>{if(record.cancelled)return;arm(id,now+Number(ms||0),()=>{if(record.cancelled)return;fn();schedule()})};schedule();return id},clearInterval:clearTimer,queueMicrotask,addEventListener:windowTarget.addEventListener,dispatchEvent:windowTarget.dispatchEvent,localStorage:{getItem:key=>store[key]??null,setItem(key,value){store[key]=String(value)},removeItem(key){delete store[key]}},location:{search:'',protocol:'http:',hostname:'localhost',href:'http://localhost/'},document:{addEventListener(){},querySelector(){return button},createElement(){return button},dispatchEvent(){}},navigator:{onLine:true},CustomEvent:class CustomEvent{constructor(type){this.type=type}},firebase,crmSyncLogic:logic};
+ const windowTarget=eventTarget(),documentTarget=eventTarget();
+ const context={console,URL,URLSearchParams,crypto,TextEncoder,Intl,structuredClone,Date:Clock,setTimeout(fn,ms){const id=++timerSeq;arm(id,now+Number(ms||0),fn);return id},clearTimeout:clearTimer,setInterval(fn,ms){const id=++timerSeq,record={cancelled:false};intervals.set(id,record);const schedule=()=>{if(record.cancelled)return;arm(id,now+Number(ms||0),()=>{if(record.cancelled)return;fn();schedule()})};schedule();return id},clearInterval:clearTimer,queueMicrotask,addEventListener:windowTarget.addEventListener,dispatchEvent:windowTarget.dispatchEvent,localStorage:{getItem:key=>store[key]??null,setItem(key,value){store[key]=String(value)},removeItem(key){delete store[key]}},location:{search:'',protocol:'http:',hostname:'localhost',href:'http://localhost/'},document:{addEventListener:documentTarget.addEventListener.bind(documentTarget),dispatchEvent:documentTarget.dispatchEvent.bind(documentTarget),querySelector(){return button},createElement(){return button}},navigator:{onLine:true},CustomEvent:class CustomEvent{constructor(type){this.type=type}},firebase,crmSyncLogic:logic};
  context.window=context;context.globalThis=context;
  const disk={value:clone(diskState)};
  vm.createContext(context);
  vm.runInContext(fs.readFileSync('./offline-store.js','utf8'),context,{filename:'offline-store.js'});
  context.read=async()=>context.seed(clone(disk.value));
- context.write=async value=>{disk.value=clone(value);return value};
+ context.write=async value=>{if(logic.sameCloudState(disk.value,value))return value;disk.value=clone(value);context.document.dispatchEvent(new context.CustomEvent('crm:local-write'));return value};
  context.localDateKey=()=>'2026-12-09';
  vm.runInContext(fs.readFileSync('./cloud-sync.js','utf8'),context,{filename:'cloud-sync.js'});
  async function settle(){let last=-1;for(let i=0;i<40;i++){flushTimers();for(let j=0;j<8;j++)await Promise.resolve();if(counts.reads===last&&timers.every(timer=>!timer.fn||timer.at>now))return;last=counts.reads}}
@@ -151,7 +151,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   assert.strictEqual(harness.button.textContent,'✓ Synced');
   assert.strictEqual(harness.counts.writes,0);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
-  assert.ok(harness.counts.partReads>0);
+  assert.strictEqual(harness.counts.partReads,0);
   const parts=harness.counts.partReads,reads=harness.counts.reads;
   for(let i=0;i<20;i++)harness.deliver();
   await harness.advance(5*60*1000);
@@ -163,6 +163,65 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   assert.strictEqual(harness.button.disabled,false);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
   assert.ok(harness.counts.reads<reads+50,`later reads ${harness.counts.reads-reads}`);
+ });
+ await test('idle timers leave every part hash equal and do not start another sync',async()=>{
+  const base=blank();
+  base.tables.contacts.push({id:1,first_name:'Ada',last_name:'Lovelace',roles:['Seller','Buyer'],last_contact:'2026-12-08T00:00:00.000Z',updated_at:'2026-12-01T00:00:00.000Z',_modified_at:'2026-12-01T00:00:00.000Z'});
+  base.tables.transactions.push({id:1,property:'1 Oak',status:'Under Contract',inspection_date:'2026-12-20',_modified_at:'2026-12-01T00:00:00.000Z',updated_at:'2026-12-01T00:00:00.000Z'});
+  base.tables.transaction_checklist.push({id:3,transaction_id:1,title:'Inspection',due_date:'2026-12-20',status:'open',notes:'Recognized contract deadline. Verify against the signed agreement.',updated_at:'2026-12-01T00:00:00.000Z',_modified_at:'2026-12-01T00:00:00.000Z'});
+  const harness=boot(base);
+  const seeded=harness.context.seed(JSON.parse(JSON.stringify(base)));
+  harness.disk.value=JSON.parse(JSON.stringify(seeded));
+  const payload=logic.cloudPayload(seeded);
+  const pieces=logic.splitCloudState(payload);
+  const chunks=Object.fromEntries(pieces.map(piece=>[piece.id,piece.hash]));
+  harness.docs.set(harness.manifestPath,{format:3,chunks,content:logic.shortHash(payload)});
+  for(const piece of pieces)harness.docs.set('users/owner/crm/part-'+piece.id,{body:piece.body});
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await harness.settle();
+  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.strictEqual(logic.manifestChunkDiff(harness.disk.value,chunks).matches,true);
+  const reads=harness.counts.reads,parts=harness.counts.partReads,writes=harness.counts.writes;
+  let ticks=0;
+  harness.context.setInterval(()=>{
+   ticks++;
+   const state=JSON.parse(JSON.stringify(harness.disk.value));
+   const stamp=new Date().toISOString();
+   for(const row of [...state.tables.contacts,...state.tables.transaction_checklist]){row.updated_at=stamp;row._modified_at=stamp}
+   harness.context.write(state);
+   harness.context.localApi('/transactions/1/checklist');
+   harness.context.localApi('/contacts/1',{method:'PUT',body:JSON.stringify({first_name:'Ada',updated_at:stamp})});
+  },60000);
+  await harness.advance(10*60*1000);
+  await harness.settle();
+  assert.ok(ticks>=10,`timers fired ${ticks}`);
+  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.strictEqual(harness.button.disabled,false);
+  assert.strictEqual(harness.counts.writes,writes);
+  assert.strictEqual(harness.counts.partReads,parts);
+  assert.ok(harness.counts.reads<reads+3,`idle reads grew by ${harness.counts.reads-reads}`);
+  assert.strictEqual(logic.manifestChunkDiff(harness.disk.value,chunks).matches,true);
+  assert.strictEqual(harness.context.localStorage.getItem('crm_cloud_pending_changes'),null);
+ });
+ await test('a manual last contact edit uploads and round-trips with updated_at and listing address',async()=>{
+  const harness=seededCrm();
+  const contact=harness.disk.value.tables.contacts[0];
+  contact.last_contact='2026-12-06';
+  contact.updated_at='2026-12-06T15:00:00.000Z';
+  contact._modified_at='2026-12-06T15:00:00.000Z';
+  harness.disk.value.tables.tasks.push({id:21,title:'Send flyer',contact_id:contact.id,status:'open',listing_address:'18 Pine Street',created_at:'2026-12-01T00:00:00.000Z',_modified_at:'2026-12-06T15:00:00.000Z',updated_at:'2026-12-06T15:00:00.000Z'});
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await untilSettled(harness);
+  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(harness.counts.writes>0);
+  const stored=JSON.stringify([...harness.docs.values()]);
+  assert.ok(stored.includes('2026-12-06'),stored);
+  assert.ok(stored.includes('2026-12-06T15:00:00.000Z'),stored);
+  assert.ok(stored.includes('18 Pine Street'),stored);
+  const again=logic.assembleCloudState([...harness.docs.entries()].filter(([path])=>path.includes('/crm/part-')).map(([path,doc])=>({id:path.split('part-')[1],body:doc.body})));
+  assert.strictEqual(again.tables.contacts.find(item=>item.id===contact.id).last_contact,'2026-12-06');
+  assert.strictEqual(again.tables.contacts.find(item=>item.id===contact.id).updated_at,'2026-12-06T15:00:00.000Z');
+  assert.strictEqual(again.tables.tasks.find(item=>item.id===21).listing_address,'18 Pine Street');
  });
  console.log('all cloud sync tests passed');
 })().catch(error=>{console.error(error);process.exit(1)});
