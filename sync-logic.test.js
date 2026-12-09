@@ -238,6 +238,18 @@ test('quota errors pause and rejected requests do not retry immediately',()=>{
  assert.ok(transient.retryMs>=5000);
 });
 
+test('idle cloud reads pause only when nothing changed, and listen retries back off',()=>{
+ let entries=[];
+ for(let i=0;i<300;i++){const step=logic.idleReadBudget(entries,1,i*1000);entries=step.entries;assert.strictEqual(step.tripped,false)}
+ assert.strictEqual(logic.idleReadBudget(entries,1,300*1000).tripped,true);
+ assert.strictEqual(logic.idleReadBudget(entries,1,300*1000+10*60*1000).tripped,false);
+ assert.strictEqual(logic.idleReadBudget([],1,0).tripped,false);
+ assert.strictEqual(logic.listenRetryDelay(1),2000);
+ assert.strictEqual(logic.listenRetryDelay(2),4000);
+ assert.ok(logic.listenRetryDelay(3)>logic.listenRetryDelay(2));
+ assert.ok(logic.listenRetryDelay(12)<=60000);
+});
+
 test('only repeated writes of the same cloud content count as a loop',()=>{
  let log=[];
  for(let i=1;i<=3;i++){const step=logic.repeatedContentWrites(log,'same',i*1000);log=step.entries;assert.strictEqual(step.tripped,false)}
