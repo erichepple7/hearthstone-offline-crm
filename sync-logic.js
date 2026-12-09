@@ -185,6 +185,11 @@
   recent.push(now);
   return {stamps:recent,tripped:recent.length>max};
  }
+ function repeatedContentWrites(entries,hash,now,{windowMs=60000,max=3}={}){
+  const recent=(entries||[]).filter(item=>item&&now-item.at<windowMs);
+  recent.push({hash,at:now});
+  return {entries:recent,tripped:recent.filter(item=>item.hash===hash).length>max};
+ }
  function needsCloudWrite(localState,remoteState){
   return canonicalSerialize(cloudPayload(localState))!==canonicalSerialize(cloudPayload(remoteState||{}));
  }
@@ -298,7 +303,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,needsCloudWrite,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,splitCloudState,assembleCloudState,shortHash,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);
