@@ -238,6 +238,17 @@ test('quota errors pause and rejected requests do not retry immediately',()=>{
  assert.ok(transient.retryMs>=5000);
 });
 
+test('manifest chunk hashes match the payload that was stored and show a field that differs',()=>{
+ const saved=state({tables:{tasks:[task({id:7,title:'Call',priority:'Medium'})]}});
+ const payload=logic.cloudPayload(saved);
+ const manifest=Object.fromEntries(logic.splitCloudState(payload).map(piece=>[piece.id,piece.hash]));
+ assert.strictEqual(logic.manifestChunkDiff(saved,manifest).matches,true);
+ const changed=state({tables:{tasks:[task({id:7,title:'Call',priority:'High'})]}});
+ const diff=logic.manifestChunkDiff(changed,manifest);
+ assert.strictEqual(diff.matches,false);
+ assert.ok(diff.rows.some(row=>!row.same&&row.local&&row.cloud&&row.local!==row.cloud));
+});
+
 test('idle cloud reads pause only when nothing changed, and listen retries back off',()=>{
  let entries=[];
  for(let i=0;i<300;i++){const step=logic.idleReadBudget(entries,1,i*1000);entries=step.entries;assert.strictEqual(step.tripped,false)}
