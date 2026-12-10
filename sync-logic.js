@@ -238,6 +238,65 @@
   const diff=manifestChunkDiff(state,manifestHashes);
   return {matches:diff.rows.every(row=>row.same),parts:diff.rows};
  }
+ const CONTACT_ROLE_OPTIONS=['Buyer','Seller','Agent','Title Company','Insurance','Appraiser','Inspector','Past Client'];
+ function calendarDay(value){
+  const text=String(value??'').trim();
+  if(!text)return '';
+  if(/^\d{4}-\d{2}-\d{2}$/.test(text))return text;
+  const parsed=Date.parse(text);
+  if(!Number.isFinite(parsed))return '';
+  const date=new Date(parsed);
+  return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
+ }
+ function canonicalRoleName(role){
+  const text=String(role??'').replace(/\s+/g,' ').trim();
+  if(!text||/^(true|false|0|1|yes|no)$/i.test(text))return '';
+  return CONTACT_ROLE_OPTIONS.find(option=>option.toLowerCase()===text.toLowerCase())||text;
+ }
+ function normalizeContactRoles(value,record){
+  const found=[];
+  const add=role=>{
+   const canonical=canonicalRoleName(role);
+   if(!canonical||found.some(item=>item.toLowerCase()===canonical.toLowerCase()))return;
+   found.push(canonical);
+  };
+  const visit=item=>{
+   if(item==null||item===false||item==='')return;
+   if(Array.isArray(item)){item.forEach(visit);return}
+   if(typeof item==='object'){
+    for(const [key,val] of Object.entries(item)){
+     if(val===false||val===0||val==='false'||val==='0'||val==null||val==='')continue;
+     if(/^\d+$/.test(key))add(val);
+     else if(val===true||val===1||val==='true'||val==='1')add(key);
+    }
+    return;
+   }
+   String(item).split(/[,|;]/).forEach(add);
+  };
+  visit(value);
+  if(record&&typeof record==='object'){
+   if(record.role)add(record.role);
+   if(record.buyer===true||record.is_buyer===true||record.isBuyer===true)add('Buyer');
+   if(record.seller===true||record.is_seller===true||record.isSeller===true)add('Seller');
+  }
+  return found;
+ }
+ function roleIsSelected(stored,roleName,record){return normalizeContactRoles(stored,record).some(role=>role.toLowerCase()===String(roleName||'').trim().toLowerCase())}
+ function contactRoleKey(contact){return normalizeContactRoles(contact?.roles,contact).map(role=>role.toLowerCase()).sort().join('|')}
+ function onboardingAlreadySatisfied(contact,plan,context={}){
+  const source=String(plan?.source||'').toLowerCase();
+  if(!['buyer','seller'].includes(source))return false;
+  const plans=context.actionPlans||[];
+  const planIds=new Set(plans.filter(item=>String(item.source||'').toLowerCase()===source).map(item=>Number(item.id)));
+  if(plan?.id!=null)planIds.add(Number(plan.id));
+  const steps=new Set((plan?.steps||[]).map(step=>String(step.title||'').trim().toLowerCase()).filter(Boolean));
+  const tasks=(context.tasks||[]).filter(task=>Number(task.contact_id)===Number(contact?.id));
+  if(tasks.some(task=>planIds.has(Number(task.action_plan_id))))return true;
+  if(steps.size&&tasks.some(task=>steps.has(String(task.title||'').trim().toLowerCase())&&/action plan/i.test(String(task.notes||''))))return true;
+  if(planIds.has(Number(contact?.behavior_plan_id))&&contact?.behavior_plan_started_at)return true;
+  const firstStage=new Set(['','new lead']);
+  return (context.opportunities||[]).some(item=>Number(item.contact_id)===Number(contact?.id)&&String(item.type||'').toLowerCase()===source&&!firstStage.has(String(item.stage||'').trim().toLowerCase()));
+ }
  function laterLastContact(left,right){
   const a=Date.parse(left||''),b=Date.parse(right||'');
   const aOk=Number.isFinite(a),bOk=Number.isFinite(b);
@@ -248,9 +307,44 @@
  }
  function keepLaterLastContact(chosen,other){
   if(!chosen||!other)return chosen;
+  // A newer record can carry a date the user typed. Do not let an older
+  // automatic "today" replace that date during sync.
+  if(chosen.last_contact_explicit)return chosen;
   const last=laterLastContact(chosen.last_contact,other.last_contact);
   if(!last||String(last)===String(chosen.last_contact||''))return chosen;
-  return {...chosen,last_contact:last};
+  const next={...chosen,last_contact:last};
+  if(other.last_contact_explicit&&String(last)===String(other.last_contact||''))next.last_contact_explicit=true;
+  return next;
+ }
+ function shouldAdvanceLastContact(contact,activityAt){
+  const stored=Date.parse(contact?.last_contact||'');
+  const at=Date.parse(activityAt||'');
+  if(!Number.isFinite(at))return false;
+  if(!Number.isFinite(stored))return true;
+  if(contact?.last_contact_explicit)return false;
+  return at>stored;
+ }
+ function resolveSavedLastContact(previous,submitted,{explicit=false}={}){
+  const day=calendarDay(submitted);
+  const previousDay=calendarDay(previous?.last_contact);
+  if(!day)return {omit:true};
+  if(previous&&day===previousDay)return {omit:true};
+  if(explicit)return {last_contact:day,last_contact_explicit:true};
+  return {last_contact:submitted,last_contact_explicit:false};
+ }
+ function resolveActivityLastContact(contact,occurred,{explicit=false,automatic=false}={}){
+  const current=contact?.last_contact||'';
+  const stored=Date.parse(current||'');
+  const at=occurred||'';
+  const next=Date.parse(at||'');
+  if(explicit){
+   const day=calendarDay(at)||at;
+   return {last_contact:day,last_contact_explicit:true,changed:String(current)!==String(day)||contact?.last_contact_explicit!==true};
+  }
+  if(!Number.isFinite(next))return {last_contact:current,last_contact_explicit:Boolean(contact?.last_contact_explicit),changed:false};
+  if(automatic&&contact?.last_contact_explicit&&(!Number.isFinite(stored)||next<=stored))return {last_contact:current,last_contact_explicit:true,changed:false};
+  if(!Number.isFinite(stored)||next>=stored)return {last_contact:at,last_contact_explicit:false,changed:String(current)!==String(at)||contact?.last_contact_explicit===true};
+  return {last_contact:current,last_contact_explicit:Boolean(contact?.last_contact_explicit),changed:false};
  }
  function needsCloudWrite(localState,remoteState){
   return shortHash(cloudPayload(localState))!==shortHash(cloudPayload(remoteState||{}));
@@ -367,7 +461,7 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES,CONTACT_ROLE_OPTIONS,calendarDay,normalizeContactRoles,roleIsSelected,contactRoleKey,onboardingAlreadySatisfied,shouldAdvanceLastContact,resolveSavedLastContact,resolveActivityLastContact};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);
