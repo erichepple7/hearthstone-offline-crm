@@ -588,7 +588,62 @@
   for(const key of Object.keys(buckets)) buckets[key].sort(compare);
   return buckets;
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES,CONTACT_ROLE_OPTIONS,calendarDay,normalizeContactRoles,roleIsSelected,contactRoleKey,onboardingAlreadySatisfied,shouldAdvanceLastContact,resolveSavedLastContact,resolveActivityLastContact,TASK_TIME_ZONE,chicagoDay,addCalendarDays,dueDay,taskTiming,recordInstant,taskIsOpen,taskIsDeleted,collapseDuplicateNurtureTasks,actionableTasks,bucketTasks};
+ function dueText(value){
+  if(value==null||value==='') return '';
+  if(value instanceof Date) return Number.isNaN(value.getTime())?'':value.toISOString();
+  if(typeof value==='object'){
+   if(typeof value.toDate==='function'){try{return value.toDate().toISOString()}catch{return ''}}
+   const seconds=value.seconds??value._seconds;
+   if(Number.isFinite(Number(seconds))) return new Date(Number(seconds)*1000).toISOString();
+   return '';
+  }
+  return String(value).trim();
+ }
+ // A date with no clock is an all-day item. A clock is Chicago wall time:
+ // "2026-12-09T10:00" stays 10:00, and an absolute timestamp is converted
+ // from UTC onto the Chicago day instead of keeping the UTC date prefix.
+ function calendarWhen(value){
+  const text=dueText(value);
+  if(!text) return {day:'',time:'',allDay:true};
+  if(/^\d{4}-\d{2}-\d{2}$/.test(text)) return {day:text,time:'',allDay:true};
+  const naive=/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/.exec(text);
+  if(naive&&!/[zZ]|[+-]\d{2}:?\d{2}$/.test(text)) return {day:naive[1],time:`${naive[2]}:${naive[3]}`,allDay:false};
+  const parsed=Date.parse(text);
+  if(!Number.isFinite(parsed)) return {day:'',time:'',allDay:true};
+  const p=zonedParts(new Date(parsed),TASK_TIME_ZONE);
+  return {day:`${p.year}-${String(p.month).padStart(2,'0')}-${String(p.day).padStart(2,'0')}`,time:`${String(p.hour).padStart(2,'0')}:${String(p.minute).padStart(2,'0')}`,allDay:false};
+ }
+ function taskShowsOnCalendar(task,source){
+  if(!task||task._calendar) return false;
+  if(taskIsDeleted(task,source)) return false;
+  const status=String(task.status||'').trim().toLowerCase();
+  if(['deleted','cancelled','canceled','archived'].includes(status)) return false;
+  if(status&&status!=='open'&&!isCompletedStatus(status)) return false;
+  const contacts=source?.tables?.contacts||source?.contacts;
+  if(Array.isArray(contacts)){
+   const id=Number(task.contact_id||0);
+   if(id){
+    const live=new Set(contacts.map(contact=>Number(contact.id)).filter(n=>Number.isFinite(n)&&n));
+    if(!live.has(id)) return false;
+   }
+  }
+  return Boolean(calendarWhen(task.due_at).day);
+ }
+ function placeCalendarDay(items,{defaultStart=5,endHour=23}={}){
+  const timed=[],allDay=[];
+  for(const item of items||[]){
+   const match=/^(\d{2}):(\d{2})$/.exec(String(item?.time||''));
+   if(!match){allDay.push(item);continue}
+   const start=Number(match[1])*60+Number(match[2]);
+   let finish=start+60;
+   const endMatch=/^(\d{2}):(\d{2})$/.exec(String(item.endTime||''));
+   if(endMatch){const end=Number(endMatch[1])*60+Number(endMatch[2]);if(end>start)finish=end}
+   timed.push({...item,startMinutes:start,endMinutes:Math.max(start+30,finish)});
+  }
+  const earliest=timed.reduce((hour,item)=>Math.min(hour,Math.floor(item.startMinutes/60)),defaultStart);
+  return {timed,allDay,startHour:Math.min(defaultStart,earliest),endHour,count:(items||[]).length};
+ }
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES,CONTACT_ROLE_OPTIONS,calendarDay,normalizeContactRoles,roleIsSelected,contactRoleKey,onboardingAlreadySatisfied,shouldAdvanceLastContact,resolveSavedLastContact,resolveActivityLastContact,TASK_TIME_ZONE,chicagoDay,addCalendarDays,dueDay,taskTiming,recordInstant,taskIsOpen,taskIsDeleted,collapseDuplicateNurtureTasks,actionableTasks,bucketTasks,calendarWhen,taskShowsOnCalendar,placeCalendarDay};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);
