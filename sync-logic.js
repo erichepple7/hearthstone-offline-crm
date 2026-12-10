@@ -461,7 +461,134 @@
   }
   return reconcileTasks(current);
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES,CONTACT_ROLE_OPTIONS,calendarDay,normalizeContactRoles,roleIsSelected,contactRoleKey,onboardingAlreadySatisfied,shouldAdvanceLastContact,resolveSavedLastContact,resolveActivityLastContact};
+ const TASK_TIME_ZONE='America/Chicago';
+ function zonedParts(date,timeZone){
+  const fmt=new Intl.DateTimeFormat('en-US',{timeZone,hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  const map={};
+  for(const part of fmt.formatToParts(date)) if(part.type!=='literal') map[part.type]=part.value;
+  let hour=Number(map.hour);
+  if(hour===24) hour=0;
+  return {year:Number(map.year),month:Number(map.month),day:Number(map.day),hour,minute:Number(map.minute),second:Number(map.second)};
+ }
+ function chicagoDay(value=new Date()){
+  const date=value instanceof Date?value:new Date(value);
+  if(Number.isNaN(date.getTime())) return '';
+  const p=zonedParts(date,TASK_TIME_ZONE);
+  return `${p.year}-${String(p.month).padStart(2,'0')}-${String(p.day).padStart(2,'0')}`;
+ }
+ function addCalendarDays(day,days){
+  const [y,m,d]=String(day||'').split('-').map(Number);
+  if(!y||!m||!d) return '';
+  const dt=new Date(Date.UTC(y,m-1,d+Number(days||0)));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth()+1).padStart(2,'0')}-${String(dt.getUTCDate()).padStart(2,'0')}`;
+ }
+ function zonedTimeToUtc(day,time,timeZone=TASK_TIME_ZONE){
+  const [y,m,d]=String(day).split('-').map(Number);
+  const [hh,mm,ss]=String(time||'00:00:00').split(':').map(n=>Number(n||0));
+  const wallAsUtc=Date.UTC(y,m-1,d,hh,mm,ss||0);
+  const offset=instant=>{const p=zonedParts(new Date(instant),timeZone);return Date.UTC(p.year,p.month-1,p.day,p.hour,p.minute,p.second)-instant};
+  let utc=wallAsUtc-offset(wallAsUtc);
+  utc=wallAsUtc-offset(utc);
+  return new Date(utc);
+ }
+ function dueDay(value){
+  const text=String(value??'').trim();
+  if(!text) return '';
+  if(/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  const naive=/^(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}/.exec(text);
+  if(naive&&!/[zZ]|[+-]\d{2}:?\d{2}$/.test(text)) return naive[1];
+  const parsed=Date.parse(text);
+  if(!Number.isFinite(parsed)) return '';
+  return chicagoDay(new Date(parsed));
+ }
+ function taskTiming(value,now=new Date()){
+  const text=String(value??'').trim();
+  if(!text) return 'undated';
+  const today=chicagoDay(now);
+  if(/^\d{4}-\d{2}-\d{2}$/.test(text)){
+   if(text<today) return 'overdue';
+   if(text===today) return 'today';
+   return 'upcoming';
+  }
+  const naive=/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)$/.exec(text);
+  let instant,day;
+  if(naive&&!/[zZ]|[+-]\d{2}:?\d{2}$/.test(text)){
+   day=naive[1];
+   instant=zonedTimeToUtc(day,naive[2].length===5?`${naive[2]}:00`:naive[2]);
+  }else{
+   const parsed=Date.parse(text);
+   if(!Number.isFinite(parsed)) return 'undated';
+   instant=new Date(parsed);
+   day=chicagoDay(instant);
+  }
+  if(Number.isNaN(instant.getTime())) return 'undated';
+  if(instant.getTime()<now.getTime()) return 'overdue';
+  if(day===today) return 'today';
+  if(day<today) return 'overdue';
+  return 'upcoming';
+ }
+ function recordInstant(value){
+  if(value==null||value==='') return NaN;
+  if(typeof value==='number') return Number.isFinite(value)?(value<1e12?value*1000:value):NaN;
+  if(typeof value==='object'){
+   const seconds=value.seconds??value._seconds;
+   if(Number.isFinite(Number(seconds))) return Number(seconds)*1000;
+  }
+  const parsed=Date.parse(value);
+  return Number.isFinite(parsed)?parsed:NaN;
+ }
+ function taskIsOpen(task){
+  if(!task||task._calendar) return false;
+  if(isCompletedStatus(task.status)) return false;
+  const status=String(task.status||'').trim().toLowerCase();
+  if(['deleted','cancelled','canceled','archived'].includes(status)) return false;
+  return status==='open';
+ }
+ function taskIsDeleted(task,state){
+  if(!task) return true;
+  if(task._deleted||task.deleted_at) return true;
+  const deleted=state?.deleted?.tasks||{};
+  if(Object.prototype.hasOwnProperty.call(deleted,String(task.id))) return true;
+  const key=taskIdentityKey(task),deletedAt=key&&state?.task_deletions?.[key];
+  if(!deletedAt) return false;
+  const born=task.created_at?Date.parse(task.created_at):0;
+  return !(born>Date.parse(deletedAt));
+ }
+ function taskHasLiveContact(task,contactIds){
+  const id=Number(task?.contact_id||0);
+  return Boolean(id&&contactIds.has(id));
+ }
+ function nextOpenMilestoneDay(transaction,now){
+  const today=chicagoDay(now);
+  const fields=['earnest_money_date','inspection_date','appraisal_date','financing_deadline','contingency_deadline','final_walkthrough_date','closing_date'];
+  return fields.map(key=>dueDay(transaction?.[key])).filter(day=>day&&day>=today).sort()[0]||'';
+ }
+ function collapseDuplicateNurtureTasks(tasks=[],transactions=[],now=new Date()){
+  const groups=new Map(),keep=new Set(),active=(transactions||[]).filter(item=>['under contract','contingent','delayed','pending'].includes(String(item.status||'').trim().toLowerCase())),automatic=task=>Boolean(task.action_plan_id||task.automation_key||/^Action plan:|^Automatic nurture/i.test(String(task.notes||'')));
+  for(const task of tasks||[]){
+   if(task._calendar||String(task.status||'').trim().toLowerCase()!=='open'||!task.contact_id||!automatic(task)){keep.add(task);continue}
+   const transaction=active.find(item=>[item.buyer_id,item.co_buyer_id,item.seller_id,item.co_seller_id].map(Number).filter(Boolean).includes(Number(task.contact_id)));
+   if(transaction&&nextOpenMilestoneDay(transaction,now)) continue;
+   const key=`${Number(task.contact_id)}|${String(task.title||'').trim().toLowerCase()}`,group=groups.get(key)||[];
+   group.push(task);groups.set(key,group);
+  }
+  for(const group of groups.values()){group.sort((a,b)=>String(b.due_at||'').localeCompare(String(a.due_at||''))||Number(b.id)-Number(a.id));keep.add(group[0])}
+  return (tasks||[]).filter(task=>keep.has(task));
+ }
+ function actionableTasks(source,now=new Date()){
+  const tasks=source?.tables?.tasks||source?.tasks||[],contacts=source?.tables?.contacts||source?.contacts||[],transactions=source?.tables?.transactions||source?.transactions||[];
+  const contactIds=new Set(contacts.map(contact=>Number(contact.id)).filter(id=>Number.isFinite(id)&&id));
+  const open=tasks.filter(task=>taskIsOpen(task)&&!taskIsDeleted(task,source)&&taskHasLiveContact(task,contactIds));
+  return collapseDuplicateNurtureTasks(open,transactions,now);
+ }
+ function bucketTasks(tasks,now=new Date()){
+  const buckets={today:[],overdue:[],upcoming:[],undated:[]};
+  for(const task of tasks||[]){const timing=taskTiming(task?.due_at,now);(buckets[timing]||buckets.undated).push(task)}
+  const compare=(a,b)=>String(a.due_at||'').localeCompare(String(b.due_at||''))||String(a.title||'').localeCompare(String(b.title||''))||(Number(a.id)||0)-(Number(b.id)||0);
+  for(const key of Object.keys(buckets)) buckets[key].sort(compare);
+  return buckets;
+ }
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES,CONTACT_ROLE_OPTIONS,calendarDay,normalizeContactRoles,roleIsSelected,contactRoleKey,onboardingAlreadySatisfied,shouldAdvanceLastContact,resolveSavedLastContact,resolveActivityLastContact,TASK_TIME_ZONE,chicagoDay,addCalendarDays,dueDay,taskTiming,recordInstant,taskIsOpen,taskIsDeleted,collapseDuplicateNurtureTasks,actionableTasks,bucketTasks};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);
