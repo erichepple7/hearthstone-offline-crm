@@ -393,4 +393,61 @@ test('one oversized record is stored in pieces and comes back whole',()=>{
  assert.strictEqual(logic.needsCloudWrite(payload,assembled),false);
 });
 
+test('contact roles survive every stored shape and checkbox matching',()=>{
+ const buyer=role=>logic.roleIsSelected(role,'Buyer');
+ assert.strictEqual(buyer(['Buyer']),true);
+ assert.strictEqual(buyer(['Seller','Buyer']),true);
+ assert.strictEqual(buyer('Buyer'),true);
+ assert.strictEqual(buyer('buyer, seller'),true);
+ assert.strictEqual(buyer({0:'Buyer',1:'Seller'}),true);
+ assert.strictEqual(buyer({Buyer:true,Seller:false}),true);
+ assert.strictEqual(logic.roleIsSelected(null,'Buyer',{is_buyer:true,role:'Seller'}),true);
+ assert.strictEqual(logic.roleIsSelected(['Seller'],'Buyer'),false);
+ // The edit form used to join role arrays into a string before asking
+ // Array.isArray, so an existing Buyer was rendered unchecked.
+ const stored=['Buyer'];
+ const rendered=Array.isArray(stored)?stored.join('\n'):stored;
+ assert.strictEqual(Array.isArray(rendered)?rendered.includes('Buyer'):false,false);
+ assert.strictEqual(logic.roleIsSelected(stored,'Buyer'),true);
+ assert.strictEqual(logic.contactRoleKey({roles:['Seller','Buyer']}),logic.contactRoleKey({roles:'buyer, Seller'}));
+ assert.notStrictEqual(logic.contactRoleKey({roles:['Buyer']}),logic.contactRoleKey({roles:[]}));
+});
+
+test('buyer onboarding is not created again once a contact already has it or has left New Lead',()=>{
+ const plan={id:5,source:'Buyer',steps:[{day:0,title:'Call to confirm goals and availability'}]};
+ const plans=[{id:5,source:'Buyer',timeline:'hot'}];
+ const chuck={id:9,roles:['Buyer'],behavior_plan_id:5,behavior_plan_started_at:'2026-11-01T00:00:00.000Z'};
+ assert.strictEqual(logic.onboardingAlreadySatisfied(chuck,plan,{opportunities:[{id:1,contact_id:9,type:'buyer',stage:'Showing Homes'}],tasks:[],actionPlans:plans}),true);
+ assert.strictEqual(logic.onboardingAlreadySatisfied({id:9,roles:['Buyer']},plan,{opportunities:[{id:1,contact_id:9,type:'buyer',stage:'New Lead'}],tasks:[{id:3,contact_id:9,action_plan_id:5,title:'Call to confirm goals and availability',status:'completed'}],actionPlans:plans}),true);
+ assert.strictEqual(logic.onboardingAlreadySatisfied({id:9,roles:['Buyer']},plan,{opportunities:[{id:1,contact_id:9,type:'buyer',stage:'New Lead'}],tasks:[],actionPlans:plans}),false);
+ assert.strictEqual(logic.onboardingAlreadySatisfied({id:2,roles:['Seller']},plan,{opportunities:[],tasks:[],actionPlans:plans}),false);
+ assert.strictEqual(logic.onboardingAlreadySatisfied({id:4,source:'Referral'},{id:8,source:'Referral',steps:[]},{opportunities:[],tasks:[],actionPlans:[]}),false);
+});
+
+test('an explicit past Last Contact is kept, and a dated note can set it',()=>{
+ const today='2026-12-10T15:00:00.000Z';
+ const yesterday='2026-12-09';
+ assert.deepStrictEqual(logic.resolveSavedLastContact({last_contact:today},yesterday,{explicit:true}),{last_contact:yesterday,last_contact_explicit:true});
+ assert.deepStrictEqual(logic.resolveSavedLastContact({last_contact:yesterday,last_contact_explicit:true},yesterday,{explicit:true}),{omit:true});
+ assert.deepStrictEqual(logic.resolveSavedLastContact({last_contact:'2026-12-01T00:00:00.000Z'},today,{explicit:false}),{last_contact:today,last_contact_explicit:false});
+ assert.deepStrictEqual(logic.resolveSavedLastContact({last_contact:today},'',{explicit:true}),{omit:true});
+ const backdated=logic.resolveActivityLastContact({last_contact:today,last_contact_explicit:false},yesterday,{explicit:true});
+ assert.strictEqual(backdated.last_contact,yesterday);
+ assert.strictEqual(backdated.last_contact_explicit,true);
+ const bumped=logic.resolveActivityLastContact({last_contact:yesterday,last_contact_explicit:true},today,{explicit:false});
+ assert.strictEqual(bumped.last_contact,today);
+ assert.strictEqual(bumped.last_contact_explicit,false);
+ const olderNote=logic.resolveActivityLastContact({last_contact:today},'2026-12-01',{explicit:false});
+ assert.strictEqual(olderNote.last_contact,today);
+ assert.strictEqual(olderNote.changed,false);
+ assert.strictEqual(logic.shouldAdvanceLastContact({last_contact:yesterday,last_contact_explicit:true},today),false);
+ assert.strictEqual(logic.shouldAdvanceLastContact({last_contact:'2026-12-01'},today),true);
+ assert.strictEqual(logic.shouldAdvanceLastContact({last_contact:''},today),true);
+ const explicitEdit={id:9,first_name:'Chuck',last_contact:yesterday,last_contact_explicit:true,updated_at:'2026-12-10T18:00:00.000Z',_modified_at:'2026-12-10T18:00:00.000Z'};
+ const automaticToday={id:9,first_name:'Chuck',last_contact:today,updated_at:'2026-12-10T12:00:00.000Z',_modified_at:'2026-12-10T12:00:00.000Z'};
+ const kept=merge(state({tables:{contacts:[automaticToday]}}),state({tables:{contacts:[explicitEdit]}}));
+ assert.strictEqual(kept.tables.contacts[0].last_contact,yesterday);
+ assert.strictEqual(kept.tables.contacts[0].last_contact_explicit,true);
+});
+
 console.log('all sync tests passed');
