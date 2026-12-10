@@ -12,8 +12,9 @@
     const items=[],contactById=new Map(contacts.map(contact=>[Number(contact.id),contact]));
     const add=item=>items.push(item);
 
+    const taskOpen=task=>root.crmSyncLogic?.taskIsOpen?root.crmSyncLogic.taskIsOpen(task):(!task?._calendar&&isOpen(task?.status)&&!task?.completed&&!task?.completedAt&&!task?.completed_at);
     for(const task of tasks){
-      if(task._calendar||!isOpen(task.status)||!task.due_at)continue;
+      if(!taskOpen(task)||!task.due_at)continue;
       const due=atNoon(task.due_at);if(!due)continue;
       const days=daysBetween(today,due),person=task.contact_name||nameOf(contactById.get(Number(task.contact_id))),context=person==='Unnamed contact'?'':` for ${person}`;
       if(days<0)add({score:110-days,title:task.title||'Untitled task',detail:`Overdue by ${Math.abs(days)} day${Math.abs(days)===1?'':'s'}${context}.`,reason:'Overdue commitments are the highest risk for missed client service.',route:'tasks',kind:'task',id:task.id});
@@ -23,6 +24,8 @@
 
     for(const contact of contacts){
       if(!contact.next_follow_up)continue;
+      const related=tasks.filter(task=>Number(task.contact_id)===Number(contact.id)&&dateKey(task.due_at)===dateKey(contact.next_follow_up)&&!task._calendar);
+      if(related.length&&!related.some(taskOpen))continue;
       const due=atNoon(contact.next_follow_up);if(!due)continue;
       const days=daysBetween(today,due),name=nameOf(contact);
       if(days<0)add({score:102-days,title:`Follow up with ${name}`,detail:`Follow-up is ${Math.abs(days)} day${Math.abs(days)===1?'':'s'} overdue.`,reason:'A promised follow-up is waiting and can affect trust.',route:'contacts',kind:'contact',id:contact.id});
@@ -64,13 +67,15 @@
 
   function contactStrategy(data={},contactId,nowValue=new Date()){
     const contact=(data.contacts||[]).find(item=>Number(item.id)===Number(contactId));if(!contact)return null;
-    const now=new Date(nowValue),activities=(data.activities||[]).filter(item=>Number(item.contact_id)===Number(contact.id)).sort((a,b)=>String(b.occurred_at||b.created_at||'').localeCompare(String(a.occurred_at||a.created_at||''))),tasks=(data.tasks||[]).filter(item=>Number(item.contact_id)===Number(contact.id)&&isOpen(item.status)),opportunities=(data.opportunities||[]).filter(item=>Number(item.contact_id)===Number(contact.id)&&isOpen(item.status)),transactions=(data.transactions||[]).filter(item=>!['closed','cancelled'].includes(String(item.status||'').toLowerCase())),transaction=transactions.find(item=>[item.buyer_id,item.co_buyer_id,item.seller_id,item.co_seller_id].some(id=>Number(id)===Number(contact.id))),roles=Array.isArray(contact.roles)?contact.roles:[],timeline=contact.buyer_timeline||contact.seller_timeline||'',lastValue=contact.last_contact||activities[0]?.occurred_at||contact.created_at,last=lastValue?new Date(lastValue):null,daysSince=last&&!Number.isNaN(last.getTime())?Math.max(0,Math.floor((now-last)/DAY)):null,name=nameOf(contact),signals=[];
+    const taskOpen=task=>root.crmSyncLogic?.taskIsOpen?root.crmSyncLogic.taskIsOpen(task):(!task?._calendar&&isOpen(task?.status)&&!task?.completed&&!task?.completedAt&&!task?.completed_at);
+    const now=new Date(nowValue),activities=(data.activities||[]).filter(item=>Number(item.contact_id)===Number(contact.id)).sort((a,b)=>String(b.occurred_at||b.created_at||'').localeCompare(String(a.occurred_at||a.created_at||''))),tasks=(data.tasks||[]).filter(item=>Number(item.contact_id)===Number(contact.id)&&taskOpen(item)),opportunities=(data.opportunities||[]).filter(item=>Number(item.contact_id)===Number(contact.id)&&isOpen(item.status)),transactions=(data.transactions||[]).filter(item=>!['closed','cancelled'].includes(String(item.status||'').toLowerCase())),transaction=transactions.find(item=>[item.buyer_id,item.co_buyer_id,item.seller_id,item.co_seller_id].some(id=>Number(id)===Number(contact.id))),roles=Array.isArray(contact.roles)?contact.roles:[],timeline=contact.buyer_timeline||contact.seller_timeline||'',lastValue=contact.last_contact||activities[0]?.occurred_at||contact.created_at,last=lastValue?new Date(lastValue):null,daysSince=last&&!Number.isNaN(last.getTime())?Math.max(0,Math.floor((now-last)/DAY)):null,name=nameOf(contact),signals=[];
     const transactionRole=transaction?(Number(transaction.co_buyer_id)===Number(contact.id)?'co-buyer':Number(transaction.buyer_id)===Number(contact.id)?'buyer':Number(transaction.co_seller_id)===Number(contact.id)?'co-seller':'seller'):'';
     if(/hot/i.test(timeline))signals.push('The contact is marked hot and ready.');
     else if(timeline)signals.push(`The recorded timeline is ${timeline}.`);
     if(daysSince===null)signals.push('No completed communication is recorded.');
     else signals.push(`Last recorded contact was ${daysSince} day${daysSince===1?'':'s'} ago.`);
-    if(contact.next_follow_up)signals.push(`A follow-up is scheduled for ${dateKey(contact.next_follow_up)}.`);else signals.push('No next follow-up is scheduled.');
+    const followTasks=(data.tasks||[]).filter(item=>Number(item.contact_id)===Number(contact.id)&&dateKey(item.due_at)===dateKey(contact.next_follow_up)&&!item._calendar),followLive=Boolean(contact.next_follow_up&&(!followTasks.length||followTasks.some(taskOpen)));
+    if(followLive)signals.push(`A follow-up is scheduled for ${dateKey(contact.next_follow_up)}.`);else signals.push('No next follow-up is scheduled.');
     if(transaction)signals.push(`${name} is the ${transactionRole} in the active transaction for ${transaction.property||'the property'}.`);
     if(opportunities.length)signals.push(`${opportunities.length} active ${opportunities.map(item=>item.type).join(' and ')} opportunity${opportunities.length===1?' is':'ies are'} open.`);
     const urgent=/hot/i.test(timeline)||daysSince===null||daysSince>=14||contact.next_follow_up&&dateKey(contact.next_follow_up)<=dateKey(now.toISOString()),title=transaction?`Review transaction milestones with ${name}`:roles.some(role=>String(role).toLowerCase()==='seller')?'Discuss timing and next steps':roles.some(role=>String(role).toLowerCase()==='buyer')?'Confirm search priorities and next steps':'Personal follow-up',due=new Date(now);due.setDate(due.getDate()+(urgent?0:2));due.setHours(9,0,0,0);

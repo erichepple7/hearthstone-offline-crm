@@ -79,6 +79,87 @@ test('an identity tombstone keeps a recreated copy of a deleted task from coming
  assert.strictEqual(buckets.overdue.length+buckets.today.length+buckets.upcoming.length,0);
 });
 
+const thursday=new Date('2026-12-10T20:00:00.000Z');
+
+test('every stored completion shape stays closed, including when status still says open',()=>{
+ const shapes=[
+  {status:'completed'},
+  {status:'Completed'},
+  {status:'COMPLETE'},
+  {status:'done'},
+  {status:'Done'},
+  {status:'finished'},
+  {status:'Closed'},
+  {status:'open',completed:true},
+  {status:'open',completed:'true'},
+  {status:'open',isCompleted:true},
+  {status:'open',done:1},
+  {status:'open',completedAt:'2026-12-09T15:00:00.000Z'},
+  {status:'Open',completed_at:'2026-12-09T18:00:00.000Z'},
+  {status:'open',completedAt:{seconds:1765288800}},
+  {status:'open',completed_at:null,completed:false}
+ ];
+ const finished=shapes.slice(0,-1),stillOpen=shapes.at(-1);
+ for(const task of finished) assert.strictEqual(logic.taskIsOpen({id:1,contact_id:1,due_at:'2026-12-02T09:00',...task}),false,JSON.stringify(task));
+ assert.strictEqual(logic.taskIsOpen({id:1,contact_id:1,due_at:'2026-12-02T09:00',...stillOpen}),true);
+ assert.strictEqual(logic.taskIsCompleted({status:'open',completed_at:null}),false);
+});
+
+test('attention flags come from live open tasks and skip the completed examples',()=>{
+ const contacts=[
+  {id:1,first_name:'Anne Marie',last_name:'Roop'},
+  {id:2,first_name:'Margret',last_name:'Martin'},
+  {id:3,first_name:'Tim',last_name:'Dwyer'},
+  {id:4,first_name:'Chris',last_name:'Reeves',next_follow_up:'2026-12-02'},
+  {id:5,first_name:'Scott',last_name:'Long'},
+  {id:6,first_name:'Michelle',last_name:'Raymond'},
+  {id:7,first_name:'Pat',last_name:'Example'},
+  {id:8,first_name:'Riley',last_name:'Quinn'}
+ ];
+ const tasks=[
+  {id:1,contact_id:1,title:'Call Anne',status:'completed',due_at:'2026-12-01T09:00'},
+  {id:2,contact_id:1,title:'Text Anne',status:'Completed',due_at:'2026-12-02T09:00'},
+  {id:3,contact_id:1,title:'Email Anne',status:'done',due_at:'2026-12-03T09:00'},
+  {id:4,contact_id:1,title:'Note Anne',status:'Done',due_at:'2026-12-04T09:00'},
+  {id:5,contact_id:1,title:'Plan Anne',status:'COMPLETE',due_at:'2026-12-05T09:00'},
+  {id:6,contact_id:1,title:'Old step',status:'open',completed:true,due_at:'2026-12-06T09:00'},
+  {id:7,contact_id:1,title:'Showings copy',status:'open',completedAt:'2026-12-09T15:00:00.000Z',due_at:'2026-12-07T09:00'},
+  {id:8,contact_id:1,title:'Closed copy',status:'Open',completed_at:'2026-12-09T18:00:00.000Z',due_at:'2026-12-08T09:00'},
+  {id:9,contact_id:2,title:'Showings',status:'open',completed:true,due_at:'2026-12-08T14:00'},
+  {id:10,contact_id:2,title:'Review offer',status:'completed',due_at:'2026-12-07T09:00'},
+  {id:11,contact_id:2,title:'Confirm financing',status:'open',due_at:'2026-12-04T09:00'},
+  {id:12,contact_id:3,title:'Confirm long-range goals',status:'Done',due_at:'2026-12-08T09:00'},
+  {id:13,contact_id:4,title:'Contact follow-up',status:'completed',due_at:'2026-12-02T09:00'},
+  {id:14,contact_id:5,title:'Check financing progress',status:'COMPLETE',due_at:'2026-11-30T09:00'},
+  {id:15,contact_id:6,title:'Share market update',status:'open',completedAt:'2026-12-09T16:00:00.000Z',due_at:'2026-11-29T09:00'},
+  {id:16,contact_id:7,title:'Call Pat',status:'open',due_at:'2026-12-03T09:00'},
+  {id:17,contact_id:99,title:'Ghost task',status:'open',due_at:'2026-12-01T09:00'},
+  {id:18,contact_id:2,title:'Showings',status:'open',due_at:'2026-12-01T09:00',_deleted:true},
+  {id:19,contact_id:7,title:'Check in',status:'open',due_at:'2026-12-02T09:00',action_plan_id:4},
+  {id:20,contact_id:7,title:'Check in',status:'open',due_at:'2026-12-20T09:00',action_plan_id:4}
+ ];
+ const source={tables:{contacts,tasks,transactions:[]},deleted:{},task_deletions:{}};
+ const attention=contact=>logic.contactAttention(contact,source,thursday);
+ assert.strictEqual(attention(contacts[0]).summary,'','Anne Marie has no open tasks');
+ assert.strictEqual(attention(contacts[0]).overdue.length,0);
+ assert.ok(!/showings/i.test(attention(contacts[1]).summary),'Margret’s completed Dec 8 showing is not an overdue flag');
+ assert.strictEqual(attention(contacts[1]).summary,'Confirm financing · Dec 4');
+ assert.strictEqual(attention(contacts[2]).summary,'');
+ assert.strictEqual(attention(contacts[3]).summary,'','a completed follow-up does not stay due from the stored date');
+ assert.strictEqual(attention(contacts[4]).summary,'');
+ assert.strictEqual(attention(contacts[5]).summary,'');
+ assert.strictEqual(attention(contacts[6]).summary,'Call Pat · Dec 3');
+ assert.deepStrictEqual(attention(contacts[6]).overdue.map(task=>task.id),[16],'the older duplicate check-in does not stay overdue');
+ assert.strictEqual(logic.contactAttention(contacts[7],source,thursday,{expectsNextStep:true}).summary,'no next step set');
+ assert.strictEqual(logic.contactAttention(contacts[1],source,thursday,{clientChange:true}).summary,'Confirm financing · Dec 4 · client change');
+ assert.strictEqual(logic.contactAttention(contacts[0],source,thursday,{clientChange:true}).summary,'','client change alone does not revive completed tasks');
+ const two={tables:{contacts:[{id:2,first_name:'Margret',last_name:'Martin'}],tasks:[
+  {id:1,contact_id:2,title:'Send checklist',status:'open',due_at:'2026-12-06T09:00'},
+  {id:2,contact_id:2,title:'Showings',status:'open',due_at:'2026-12-08T14:00'}
+ ],transactions:[]}};
+ assert.strictEqual(logic.contactAttention(two.tables.contacts[0],two,thursday).summary,'2 overdue, including Send checklist on Dec 6');
+});
+
 function boot(){
  const disk={value:null};
  const document={addEventListener(){},dispatchEvent(){},createElement(){return {}},querySelector(){return null}};

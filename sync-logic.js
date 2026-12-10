@@ -537,9 +537,33 @@
   const parsed=Date.parse(value);
   return Number.isFinite(parsed)?parsed:NaN;
  }
+ function truthyFlag(value){
+  if(value===true||value===1) return true;
+  const text=String(value??'').trim().toLowerCase();
+  return text==='true'||text==='yes'||text==='y'||text==='1';
+ }
+ function completionInstant(value){
+  if(value==null||value===false) return NaN;
+  if(typeof value==='string'){
+   const text=value.trim().toLowerCase();
+   if(!text||['null','undefined','false','0'].includes(text)) return NaN;
+  }
+  return recordInstant(value);
+ }
+ // Read-only. A task is finished when any stored shape says so: a completed
+ // status (any capitalization), a completed/done boolean, or a completion
+ // timestamp under either completed_at or completedAt. Nothing here is written back.
+ function taskIsCompleted(task){
+  if(!task||typeof task!=='object') return false;
+  if(isCompletedStatus(task.status)) return true;
+  const status=String(task.status??'').trim().toLowerCase();
+  if(['finished','closed'].includes(status)) return true;
+  if(['completed','is_completed','isCompleted','is_complete','isComplete','done'].some(key=>truthyFlag(task[key]))) return true;
+  return ['completed_at','completedAt','completed_on','completedOn','closed_at','closedAt'].some(key=>Number.isFinite(completionInstant(task[key])));
+ }
  function taskIsOpen(task){
   if(!task||task._calendar) return false;
-  if(isCompletedStatus(task.status)) return false;
+  if(taskIsCompleted(task)) return false;
   const status=String(task.status||'').trim().toLowerCase();
   if(['deleted','cancelled','canceled','archived'].includes(status)) return false;
   return status==='open';
@@ -580,6 +604,45 @@
   const contactIds=new Set(contacts.map(contact=>Number(contact.id)).filter(id=>Number.isFinite(id)&&id));
   const open=tasks.filter(task=>taskIsOpen(task)&&!taskIsDeleted(task,source)&&taskHasLiveContact(task,contactIds));
   return collapseDuplicateNurtureTasks(open,transactions,now);
+ }
+ function formatAttentionDay(value){
+  const day=dueDay(value);
+  if(!day) return '';
+  const [year,month,date]=day.split('-').map(Number);
+  return new Date(Date.UTC(year,month-1,date,12)).toLocaleDateString('en-US',{month:'short',day:'numeric',timeZone:'UTC'});
+ }
+ function contactAttention(contact,source,now=new Date(),options={}){
+  const empty={open:[],overdue:[],today:[],upcoming:[],undated:[],flags:[],summary:'',next:null};
+  if(!contact) return empty;
+  const open=actionableTasks(source,now).filter(task=>Number(task.contact_id)===Number(contact.id));
+  const buckets=bucketTasks(open,now);
+  const flags=[];
+  const titleOf=task=>String(task?.title||'Task').trim()||'Task';
+  if(buckets.overdue.length){
+   const first=buckets.overdue[0],when=formatAttentionDay(first.due_at),title=titleOf(first);
+   if(buckets.overdue.length===1&&/follow/i.test(title)) flags.push({kind:'overdue',text:`follow-up from ${when}`});
+   else if(buckets.overdue.length===1) flags.push({kind:'overdue',text:`${title} · ${when}`});
+   else flags.push({kind:'overdue',text:`${buckets.overdue.length} overdue, including ${title} on ${when}`});
+  }
+  if(buckets.today.length){
+   const first=buckets.today[0];
+   flags.push({kind:'today',text:buckets.today.length===1?`${titleOf(first)} · ${formatAttentionDay(first.due_at)}`:`${buckets.today.length} due today`});
+  }
+  const tasks=source?.tables?.tasks||source?.tasks||[];
+  const storedDay=dueDay(contact.next_follow_up);
+  const today=chicagoDay(now);
+  const completedFollow=dueDay(contact.last_follow_up_completed_at);
+  const related=storedDay?tasks.filter(task=>!task._calendar&&Number(task.contact_id)===Number(contact.id)&&dueDay(task.due_at)===storedDay):[];
+  const storedStillOpen=Boolean(storedDay&&!(completedFollow&&storedDay<=completedFollow)&&(!related.length||related.some(task=>taskIsOpen(task)&&!taskIsDeleted(task,source))));
+  const storedLive=Boolean(storedStillOpen&&storedDay<=today);
+  const futureStored=Boolean(storedStillOpen&&storedDay>today);
+  const storedLabel=storedLive?formatAttentionDay(contact.next_follow_up):'';
+  if(storedLive&&!flags.some(flag=>flag.kind==='followup'||flag.text.includes(storedLabel))) flags.push({kind:'followup',text:`follow-up from ${storedLabel}`});
+  if(!open.length&&!storedLive&&!futureStored&&options.expectsNextStep) flags.push({kind:'missing',text:'no next step set'});
+  if(options.clientChange&&flags.length) flags.push({kind:'change',text:'client change'});
+  const sorted=open.slice().sort((a,b)=>String(a.due_at||'9999').localeCompare(String(b.due_at||'9999'))||(Number(a.id)||0)-(Number(b.id)||0));
+  const next=sorted[0]||(storedStillOpen?{id:`followup-${contact.id}`,contact_id:contact.id,title:'Follow-up',due_at:contact.next_follow_up,_followup:true}:null);
+  return {open:sorted,overdue:buckets.overdue,today:buckets.today,upcoming:buckets.upcoming,undated:buckets.undated,flags,summary:flags.map(flag=>flag.text).join(' · '),next};
  }
  function bucketTasks(tasks,now=new Date()){
   const buckets={today:[],overdue:[],upcoming:[],undated:[]};
@@ -643,7 +706,7 @@
   const earliest=timed.reduce((hour,item)=>Math.min(hour,Math.floor(item.startMinutes/60)),defaultStart);
   return {timed,allDay,startHour:Math.min(defaultStart,earliest),endHour,count:(items||[]).length};
  }
- const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES,CONTACT_ROLE_OPTIONS,calendarDay,normalizeContactRoles,roleIsSelected,contactRoleKey,onboardingAlreadySatisfied,shouldAdvanceLastContact,resolveSavedLastContact,resolveActivityLastContact,TASK_TIME_ZONE,chicagoDay,addCalendarDays,dueDay,taskTiming,recordInstant,taskIsOpen,taskIsDeleted,collapseDuplicateNurtureTasks,actionableTasks,bucketTasks,calendarWhen,taskShowsOnCalendar,placeCalendarDay};
+ const api={canonicalize,canonicalSerialize,normalizeCloud,cloudPayload,hashView,needsCloudWrite,sameCloudState,taskIdentityKey,isCompletedStatus,rememberTaskDeletion,mergeCrm,reconcileTasks,cloudPayloadTooLarge,firestoreQuotaDay,addFirestoreUse,cloudErrorPolicy,automaticSyncBudget,repeatedContentWrites,listenRetryDelay,idleReadBudget,manifestChunkDiff,hashReport,splitCloudState,assembleCloudState,shortHash,legacyShortHash,HASH_VERSION:2,FIRESTORE_SAFE_BYTES,CLOUD_CHUNK_BYTES,CONTACT_ROLE_OPTIONS,calendarDay,normalizeContactRoles,roleIsSelected,contactRoleKey,onboardingAlreadySatisfied,shouldAdvanceLastContact,resolveSavedLastContact,resolveActivityLastContact,TASK_TIME_ZONE,chicagoDay,addCalendarDays,dueDay,taskTiming,recordInstant,taskIsCompleted,taskIsOpen,taskIsDeleted,collapseDuplicateNurtureTasks,actionableTasks,bucketTasks,formatAttentionDay,contactAttention,calendarWhen,taskShowsOnCalendar,placeCalendarDay};
  root.crmSyncLogic=api;
  if(typeof module!=='undefined')module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);
