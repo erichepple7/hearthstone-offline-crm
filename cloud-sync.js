@@ -85,10 +85,10 @@ function showPausedState(){showSyncState(syncBlockLabel||'Sync paused — saved 
 async function signInForSync(){showSyncState('Signing in…','busy');const provider=new firebase.auth.GoogleAuthProvider();provider.setCustomParameters({login_hint:CRM_OWNER_EMAIL,prompt:'select_account'});try{await firebase.auth().signInWithPopup(provider)}catch(error){console.error(error);showSyncState('Try sign in again','error');alert('Google sign-in did not finish. Close any open Google sign-in window, then tap “Try sign in again.”')}}
 function installSignInButton(){const button=syncButton();if(!button)return;button.disabled=false;button.textContent='Sign in to sync';button.dataset.state='signed-out';button.onclick=signInForSync}
 async function refreshCloudUi(){
- // Cloud sync must never replace the screen the user is working on. The merged
- // records are saved locally and appear the next time the user opens a view.
- // Only the notification badge is safe to refresh in place.
- if(typeof refreshNotifications==='function')await refreshNotifications()
+ // Sync must not navigate away from the screen the user is working on. Refresh
+ // the notification badge and, when a task view is already open, its counts.
+ if(typeof refreshNotifications==='function')await refreshNotifications();
+ if(typeof refreshTaskSurfaces==='function')await refreshTaskSurfaces()
 }
 function syncStillCurrent(epoch){return epoch===syncEpoch}
 function queueAnotherSync(){cloudSyncQueued=false;setTimeout(()=>syncFromServer('chain'),400)}
