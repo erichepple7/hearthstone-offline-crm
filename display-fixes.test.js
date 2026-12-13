@@ -31,7 +31,7 @@ function extractFunction(source,name){
 const app=fs.readFileSync('./app.js','utf8');
 const context={crmSyncLogic:logic,esc:value=>String(value??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]))};
 vm.createContext(context);
-for(const name of ['choicesWithCurrent','choiceOptionsHtml','dashboardGreeting','dashboardPrioritySummaryHtml','transactionClosingSettled']) vm.runInContext(extractFunction(app,name),context,{filename:name+'.js'});
+for(const name of ['choicesWithCurrent','choiceOptionsHtml','dashboardGreeting','dashboardPrioritySummaryHtml','transactionClosingSettled','appUpdateGuardActive','decideAppUpdate','fieldHoldsUnsavedEdit','elementIsOpenEditor','insideHiddenModal','crmWorkIsOpen']) vm.runInContext(extractFunction(app,name),context,{filename:name+'.js'});
 
 function selectedValues(html){
  return [...html.matchAll(/<option value="([^"]*)"([^>]*)>/g)].filter(match=>/\bselected\b/.test(match[2])).map(match=>match[1]);
@@ -121,10 +121,46 @@ test('task surfaces refresh when the tab is visible again and on a one-minute ti
 test('changed scripts use the next cache busters',()=>{
  const sw=fs.readFileSync('./sw.js','utf8');
  const html=fs.readFileSync('./index.html','utf8');
- assert.match(sw,/eric-hepple-crm-v298/);
- assert.match(sw,/app\.js\?v=237/);
- assert.match(html,/app\.js\?v=237/);
- assert.match(app,/sw\.js\?v=154/);
+ assert.match(sw,/eric-hepple-crm-v299/);
+ assert.match(sw,/app\.js\?v=238/);
+ assert.match(html,/app\.js\?v=238/);
+ assert.match(sw,/cloud-sync\.js\?v=76/);
+ assert.match(html,/cloud-sync\.js\?v=76/);
+ assert.match(app,/sw\.js\?v=155/);
+ assert.match(app,/crmSwCache='eric-hepple-crm-v299'/);
+ assert.match(app,/crmAppVersion='238'/);
+});
+
+function fakeDoc({modalHidden=true,active=null,fields=[]}={}){
+ const modal={classList:{contains(name){return name==='hidden'&&modalHidden}}};
+ return {activeElement:active,querySelector(sel){return sel==='#modal'?modal:null},querySelectorAll(){return fields}};
+}
+test('an app update reloads once, and waits when a form, modal, or unsaved edit is open',()=>{
+ assert.strictEqual(context.decideAppUpdate({guardActive:false,workOpen:false}).action,'reload');
+ assert.strictEqual(context.decideAppUpdate({guardActive:false,workOpen:true}).action,'banner');
+ assert.strictEqual(context.decideAppUpdate({guardActive:true,workOpen:false}).action,'ignore');
+ assert.strictEqual(context.decideAppUpdate({guardActive:true,workOpen:true}).action,'ignore');
+ const now=1_700_000_000_000;
+ assert.strictEqual(context.appUpdateGuardActive(now-10_000,now),true);
+ assert.strictEqual(context.appUpdateGuardActive(now-20_000,now),false);
+ assert.strictEqual(context.appUpdateGuardActive(0,now),false);
+ assert.strictEqual(context.appUpdateGuardActive('',now),false);
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({modalHidden:true})),false);
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({modalHidden:false})),true);
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({fields:[{tagName:'INPUT',type:'text',id:'notes',value:'Called the client',defaultValue:'',disabled:false}]})),true);
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({fields:[{tagName:'INPUT',type:'search',id:'globalSearch',value:'ada',defaultValue:'',disabled:false}]})),false);
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({fields:[{tagName:'SELECT',id:'source',disabled:false,options:[{value:'Referral',selected:true,defaultSelected:true}]}]})),false);
+ const text={value:'Text',selected:true,defaultSelected:false},referral={value:'Referral',selected:false,defaultSelected:true};
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({fields:[{tagName:'SELECT',id:'source',disabled:false,options:[referral,text]}]})),true);
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({active:{tagName:'TEXTAREA',id:'note',type:'textarea',isContentEditable:false}})),true);
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({active:{tagName:'INPUT',id:'globalSearch',type:'search',isContentEditable:false}})),false);
+ const hiddenModal={classList:{contains(name){return name==='hidden'}}};
+ const hiddenField={tagName:'INPUT',type:'text',id:'notes',value:'draft',defaultValue:'',disabled:false,closest(sel){return sel==='#modal'?hiddenModal:null}};
+ assert.strictEqual(context.crmWorkIsOpen(fakeDoc({modalHidden:true,active:hiddenField,fields:[hiddenField]})),false);
+ assert.match(app,/Tap to update/);
+ assert.match(app,/crm_sw_update_reload/);
+ assert.match(app,/controllerchange/);
+ assert.match(app,/handleServiceWorkerControllerChange/);
 });
 
 console.log('all display fix tests passed');

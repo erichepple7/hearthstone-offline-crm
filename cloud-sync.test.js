@@ -12,7 +12,7 @@ function boot(diskState,options={}){
  const manifestPath='users/owner/crm/manifest-v3';
  const button={textContent:'',dataset:{},title:'',onclick:null,disabled:false};
  const store={crm_legacy_folded_v1:'1',crm_main_v2_folded_v1:'1',crm_last_cloud_backup:'2026-12-09',crm_public_publish_v2:'{}'};
- const counts={reads:0,writes:0,partReads:0};
+ const counts={reads:0,writes:0,partReads:0,listens:0};
  let now=Date.now();
  const timers=[];
  const intervals=new Map();
@@ -22,6 +22,7 @@ function boot(diskState,options={}){
  function flushTimers(){for(let guard=0;guard<1000;guard++){const due=timers.filter(timer=>timer.fn&&timer.at<=now).sort((a,b)=>a.at-b.at||a.id-b.id);if(!due.length)return;const next=due[0],fn=next.fn;next.fn=null;fn()}throw new Error('timer flush did not settle')}
  class Clock extends Date{constructor(...args){super(...(args.length?args:[now]))}static now(){return now}}
  let listener=null,listenError=null;
+ const control={failGets:false,hangGets:false,failListens:false,silentListener:false};
  const clone=value=>JSON.parse(JSON.stringify(value));
  function manifest(){return docs.get(manifestPath)}
  function snapshot(meta){if(meta?.missing)return {exists:false,data:()=>undefined,metadata:{fromCache:false,hasPendingWrites:false}};const data=manifest();return {exists:data!=null,data:()=>data&&clone(data),metadata:{fromCache:!!meta?.fromCache,hasPendingWrites:!!meta?.hasPendingWrites}}}
@@ -32,14 +33,14 @@ function boot(diskState,options={}){
   initializeApp(){},
   firestore(){return {
    settings(){},
-   doc(path){return {path,get:async()=>{noteGet(path);await Promise.resolve();return {exists:docs.has(path),data:()=>docs.get(path)&&clone(docs.get(path))}},set:async value=>remember(path,value),delete:async()=>{docs.delete(path)},onSnapshot(fn,onError){listener=fn;listenError=onError;const detach=()=>{if(listener===fn)listener=null};if(options.failListens){queueMicrotask(()=>{if(listener===fn)onError(Object.assign(new Error('net::ERR_PROXY_CONNECTION_FAILED'),{code:'unavailable'}))});return detach}queueMicrotask(()=>deliver({fromCache:true}));queueMicrotask(()=>deliver({hasPendingWrites:true}));queueMicrotask(()=>deliver());return detach}}},
+   doc(path){return {path,get:async()=>{if(control.hangGets)return new Promise(()=>{});if(control.failGets)throw Object.assign(new Error('Failed to fetch'),{code:'unavailable'});noteGet(path);await Promise.resolve();return {exists:docs.has(path),data:()=>docs.get(path)&&clone(docs.get(path))}},set:async value=>remember(path,value),delete:async()=>{docs.delete(path)},onSnapshot(fn,onError){counts.listens++;listener=fn;listenError=onError;const detach=()=>{if(listener===fn)listener=null};if(options.failListens||control.failListens){queueMicrotask(()=>{if(listener===fn)onError(Object.assign(new Error('net::ERR_PROXY_CONNECTION_FAILED'),{code:'unavailable'}))});return detach}if(control.silentListener)return detach;queueMicrotask(()=>deliver({fromCache:true}));queueMicrotask(()=>deliver({hasPendingWrites:true}));queueMicrotask(()=>deliver());return detach}}},
    collection(){return {doc(){return {get:async()=>({exists:false,data:()=>null}),set:async()=>{},delete:async()=>{}}},where(){return {onSnapshot(){return ()=>{}}}}}},
    runTransaction(fn){const tx={get:async ref=>{noteGet(ref.path);await Promise.resolve();return {exists:docs.has(ref.path),data:()=>docs.get(ref.path)&&clone(docs.get(ref.path))}},set(ref,value){remember(ref.path,value)},delete(ref){docs.delete(ref.path)}};return Promise.resolve(fn(tx))}
   }},
   auth(){return {setPersistence:async()=>{},signOut:async()=>{},onAuthStateChanged(){},GoogleAuthProvider:class{setCustomParameters(){}}}}
  };
  const windowTarget=eventTarget(),documentTarget=eventTarget();
- const context={console,URL,URLSearchParams,crypto,TextEncoder,Intl,structuredClone,Date:Clock,setTimeout(fn,ms){const id=++timerSeq;arm(id,now+Number(ms||0),fn);return id},clearTimeout:clearTimer,setInterval(fn,ms){const id=++timerSeq,record={cancelled:false};intervals.set(id,record);const schedule=()=>{if(record.cancelled)return;arm(id,now+Number(ms||0),()=>{if(record.cancelled)return;fn();schedule()})};schedule();return id},clearInterval:clearTimer,queueMicrotask,addEventListener:windowTarget.addEventListener,dispatchEvent:windowTarget.dispatchEvent,localStorage:{getItem:key=>store[key]??null,setItem(key,value){store[key]=String(value)},removeItem(key){delete store[key]}},location:{search:'',protocol:'http:',hostname:'localhost',href:'http://localhost/'},document:{addEventListener:documentTarget.addEventListener.bind(documentTarget),dispatchEvent:documentTarget.dispatchEvent.bind(documentTarget),querySelector(){return button},createElement(){return button}},navigator:{onLine:true},CustomEvent:class CustomEvent{constructor(type){this.type=type}},firebase,crmSyncLogic:logic};
+ const context={console,URL,URLSearchParams,crypto,TextEncoder,Intl,structuredClone,Date:Clock,setTimeout(fn,ms){const id=++timerSeq;arm(id,now+Number(ms||0),fn);return id},clearTimeout:clearTimer,setInterval(fn,ms){const id=++timerSeq,record={cancelled:false};intervals.set(id,record);const schedule=()=>{if(record.cancelled)return;arm(id,now+Number(ms||0),()=>{if(record.cancelled)return;fn();schedule()})};schedule();return id},clearInterval:clearTimer,queueMicrotask,addEventListener:windowTarget.addEventListener,dispatchEvent:windowTarget.dispatchEvent,localStorage:{getItem:key=>store[key]??null,setItem(key,value){store[key]=String(value)},removeItem(key){delete store[key]}},location:{search:'',protocol:'http:',hostname:'localhost',href:'http://localhost/'},document:{visibilityState:'visible',addEventListener:documentTarget.addEventListener.bind(documentTarget),dispatchEvent:documentTarget.dispatchEvent.bind(documentTarget),querySelector(){return button},createElement(){return button}},navigator:{onLine:true},CustomEvent:class CustomEvent{constructor(type){this.type=type}},firebase,crmSyncLogic:logic};
  context.window=context;context.globalThis=context;
  const disk={value:clone(diskState)};
  vm.createContext(context);
@@ -50,7 +51,7 @@ function boot(diskState,options={}){
  vm.runInContext(fs.readFileSync('./cloud-sync.js','utf8'),context,{filename:'cloud-sync.js'});
  async function settle(){let last=-1;for(let i=0;i<40;i++){flushTimers();for(let j=0;j<8;j++)await Promise.resolve();if(counts.reads===last&&timers.every(timer=>!timer.fn||timer.at>now))return;last=counts.reads}}
  async function advance(ms){const end=now+ms;while(now<end){const pending=timers.filter(timer=>timer.fn&&timer.at>now).sort((a,b)=>a.at-b.at);now=pending.length?Math.min(pending[0].at,end):end;await settle();if(!pending.length)break}now=end;await settle()}
- return {context,docs,manifestPath,counts,button,disk,deliver,settle,advance,drop(){if(listenError)listenError(Object.assign(new Error('ERR_HTTP2_PING_FAILED'),{code:'unavailable'}))},replay(){deliver();deliver({fromCache:true});deliver({hasPendingWrites:true});deliver({missing:true})}};
+ return {context,docs,manifestPath,counts,button,disk,deliver,settle,advance,control,drop(){if(listenError)listenError(Object.assign(new Error('ERR_HTTP2_PING_FAILED'),{code:'unavailable'}))},replay(){deliver();deliver({fromCache:true});deliver({hasPendingWrites:true});deliver({missing:true})}};
 }
 
 function publish(harness,state){
@@ -76,7 +77,9 @@ function seededCrm(options){
  return harness;
 }
 function wait(ms){return new Promise(resolve=>setTimeout(resolve,ms))}
-async function untilSettled(harness){for(let i=0;i<50;i++){await harness.settle();if(!harness.context.crmSyncBlocked()&&harness.button.textContent==='✓ Synced')return;await wait(10)}return}
+function isSyncedLabel(text){return /^✓ Synced \d{1,2}:\d{2} [AP]M$/.test(String(text||''))}
+function chicagoTime(ms){return new Date(ms).toLocaleTimeString('en-US',{timeZone:'America/Chicago',hour:'numeric',minute:'2-digit'}).replace(/\u202f|\u00a0/g,' ').replace(/\s+/g,' ').trim()}
+async function untilSettled(harness){for(let i=0;i<50;i++){await harness.settle();if(!harness.context.crmSyncBlocked()&&isSyncedLabel(harness.button.textContent))return;await wait(10)}return}
 
 async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){console.error('FAIL',name);throw error}}
 
@@ -89,7 +92,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await untilSettled(harness);
   assert.strictEqual(harness.counts.writes,0);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.strictEqual(harness.disk.value.tables.tasks.find(task=>task.id===7).status,'completed');
   assert.strictEqual(harness.disk.value.deleted.tasks['4'],'2026-12-08T15:00:00.000Z');
  });
@@ -103,7 +106,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await untilSettled(harness);
   const saved=harness.counts.writes;
   assert.ok(saved>0&&saved<8,`expected one small save, got ${saved} writes`);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   for(let i=0;i<10;i++){harness.replay();await harness.settle()}
   harness.drop();
   await harness.advance(2500);
@@ -111,7 +114,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await harness.settle();
   assert.strictEqual(harness.counts.writes,saved);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.ok(JSON.stringify([...harness.docs.values()]).includes('changed on this device'));
   assert.strictEqual(harness.disk.value.deleted.tasks['4'],'2026-12-08T15:00:00.000Z');
  });
@@ -122,14 +125,14 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await harness.settle();
   assert.strictEqual(harness.counts.partReads,0);
   assert.strictEqual(harness.counts.writes,0);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.strictEqual(harness.button.textContent,'Sync failed, retrying');
   assert.strictEqual(harness.button.disabled,false);
   await harness.advance(5*60*1000);
   assert.ok(harness.counts.reads>=3&&harness.counts.reads<20,`idle reads ${harness.counts.reads}`);
   assert.strictEqual(harness.counts.partReads,0);
   assert.strictEqual(harness.counts.writes,0);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.strictEqual(harness.button.disabled,false);
  });
 
@@ -156,7 +159,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   for(const piece of pieces)harness.docs.set('users/owner/crm/part-'+piece.id,{body:piece.body});
   await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
   await harness.settle();
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.strictEqual(harness.counts.writes,0);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
   assert.strictEqual(harness.counts.partReads,0);
@@ -167,7 +170,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await harness.settle();
   assert.strictEqual(harness.counts.partReads,parts);
   assert.strictEqual(harness.counts.writes,0);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.strictEqual(harness.button.disabled,false);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
   assert.ok(harness.counts.reads<reads+50,`later reads ${harness.counts.reads-reads}`);
@@ -187,7 +190,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   for(const piece of pieces)harness.docs.set('users/owner/crm/part-'+piece.id,{body:piece.body});
   await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
   await harness.settle();
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.strictEqual(logic.manifestChunkDiff(harness.disk.value,chunks).matches,true);
   const reads=harness.counts.reads,parts=harness.counts.partReads,writes=harness.counts.writes;
   let ticks=0;
@@ -203,7 +206,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await harness.advance(10*60*1000);
   await harness.settle();
   assert.ok(ticks>=10,`timers fired ${ticks}`);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.strictEqual(harness.button.disabled,false);
   assert.strictEqual(harness.counts.writes,writes);
   assert.strictEqual(harness.counts.partReads,parts);
@@ -220,7 +223,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   harness.disk.value.tables.tasks.push({id:21,title:'Send flyer',contact_id:contact.id,status:'open',listing_address:'18 Pine Street',created_at:'2026-12-01T00:00:00.000Z',_modified_at:'2026-12-06T15:00:00.000Z',updated_at:'2026-12-06T15:00:00.000Z'});
   await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
   await untilSettled(harness);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.ok(harness.counts.writes>0);
   const stored=JSON.stringify([...harness.docs.values()]);
   assert.ok(stored.includes('2026-12-06'),stored);
@@ -268,7 +271,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await harness.advance(5*60*1000);
   for(let i=0;i<10;i++)harness.deliver();
   await harness.settle();
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.strictEqual(harness.context.crmSyncBlocked(),false);
   assert.ok(harness.counts.writes<=1,`writes ${harness.counts.writes}`);
   assert.ok(harness.counts.reads<=3,`reads ${harness.counts.reads}`);
@@ -307,7 +310,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await harness.advance(5*60*1000);
   await harness.settle();
   assert.strictEqual(harness.counts.writes,writes);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
  });
  await test('a transaction save updates linked pipeline fields and another reconcile does not write',async()=>{
   const stamp='2026-12-01T00:00:00.000Z';
@@ -345,7 +348,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await harness.settle();
   assert.strictEqual(harness.counts.writes,settled);
   assert.strictEqual(harness.context.localStorage.getItem('crm_cloud_pending_changes'),null);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
  });
  await test('viewing an imported transaction creates its deadline checklist once',async()=>{
   const stamp='2026-12-01T00:00:00.000Z';
@@ -375,7 +378,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   assert.strictEqual(second.length,first.length);
   assert.strictEqual(harness.counts.writes,settled);
   assert.strictEqual(harness.context.localStorage.getItem('crm_cloud_pending_changes'),null);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
  });
  await test('clearing a deadline removes its open checklist item once',async()=>{
   const stamp='2026-12-01T00:00:00.000Z';
@@ -407,7 +410,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   assert.strictEqual(again.length,0);
   assert.strictEqual(harness.counts.writes,settled);
   assert.strictEqual(harness.context.localStorage.getItem('crm_cloud_pending_changes'),null);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
  });
  await test('viewing a contact, pipeline, transaction list, or checklist repeatedly does not sync',async()=>{
   const stamp='2026-12-01T00:00:00.000Z';
@@ -436,8 +439,75 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   await harness.settle();
   assert.strictEqual(harness.counts.writes,writes);
   assert.strictEqual(harness.context.localStorage.getItem('crm_cloud_pending_changes'),null);
-  assert.strictEqual(harness.button.textContent,'✓ Synced');
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
   assert.strictEqual(harness.disk.value.tables.transaction_checklist.find(item=>item.id===3).title,'Inspection');
+ });
+ await test('the sync label names the Chicago confirmation and does not stay Synced after an error or a timeout',async()=>{
+  const harness=seededCrm();
+  harness.context.crmSwCache='eric-hepple-crm-v299';
+  harness.context.crmAppVersion='238';
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await untilSettled(harness);
+  const confirmed=harness.context.crmSyncStatus();
+  const chicago=chicagoTime(confirmed.lastConfirmedServerAt);
+  const utc=new Date(confirmed.lastConfirmedServerAt).toLocaleTimeString('en-US',{timeZone:'UTC',hour:'numeric',minute:'2-digit'}).replace(/\u202f|\u00a0/g,' ').replace(/\s+/g,' ').trim();
+  assert.strictEqual(harness.button.textContent,`✓ Synced ${chicago}`);
+  assert.notStrictEqual(chicago,utc);
+  assert.match(confirmed.build,/eric-hepple-crm-v299/);
+  assert.match(confirmed.build,/app\.js\?v=238/);
+  assert.match(confirmed.build,new RegExp(`Last successful pull ${chicago.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}`));
+  assert.match(fs.readFileSync('./cloud-sync.js','utf8'),/syncBuildSummary\(\)/);
+  harness.drop();
+  assert.strictEqual(harness.button.textContent,'Sync failed, retrying');
+  harness.control.silentListener=true;
+  harness.control.failGets=true;
+  await harness.advance(61000);
+  harness.context.dispatchEvent({type:'focus'});
+  await harness.settle();
+  assert.strictEqual(harness.button.textContent,`Not synced since ${chicago}`);
+ });
+
+ await test('a sync that never finishes stops claiming Synced',async()=>{
+  const harness=seededCrm();
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await untilSettled(harness);
+  harness.control.hangGets=true;
+  harness.context.document.dispatchEvent(new harness.context.CustomEvent('crm:local-write'));
+  await harness.advance(46000);
+  assert.strictEqual(harness.button.textContent,'Sync failed, retrying');
+  assert.doesNotMatch(harness.button.textContent,/✓ Synced/);
+ });
+
+ await test('returning to the tab after a minute rechecks the cloud while the listener still looks attached',async()=>{
+  const harness=seededCrm();
+  await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
+  await untilSettled(harness);
+  assert.strictEqual(harness.context.crmSyncStatus().listenerAttached,true);
+  const reads=harness.counts.reads,listens=harness.counts.listens;
+  harness.context.dispatchEvent({type:'pageshow'});
+  harness.context.dispatchEvent({type:'focus'});
+  harness.context.document.dispatchEvent({type:'visibilitychange'});
+  await harness.settle();
+  assert.strictEqual(harness.counts.reads,reads);
+  assert.strictEqual(harness.counts.listens,listens);
+  const manifest=harness.docs.get(harness.manifestPath);
+  const id=Object.keys(manifest.chunks).find(key=>key.startsWith('t_contacts'));
+  const partPath='users/owner/crm/part-'+id;
+  const body=JSON.parse(JSON.stringify(harness.docs.get(partPath).body));
+  const row=body.find(item=>item&&item.first_name);
+  row.first_name='FromPhone';
+  row.updated_at='2026-12-13T20:00:00.000Z';
+  row._modified_at='2026-12-13T20:00:00.000Z';
+  harness.docs.set(partPath,{body});
+  manifest.chunks[id]=logic.shortHash(body);
+  harness.docs.set(harness.manifestPath,manifest);
+  await harness.advance(61000);
+  harness.context.document.dispatchEvent({type:'visibilitychange'});
+  await untilSettled(harness);
+  assert.ok(harness.counts.reads>reads,`reads ${harness.counts.reads} from ${reads}`);
+  assert.ok(harness.counts.listens>listens,`listens ${harness.counts.listens} from ${listens}`);
+  assert.ok(JSON.stringify(harness.disk.value).includes('FromPhone'));
+  assert.ok(isSyncedLabel(harness.button.textContent),harness.button.textContent);
  });
  console.log('all cloud sync tests passed');
 })().catch(error=>{console.error(error);process.exit(1)});
