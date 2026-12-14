@@ -444,8 +444,8 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
  });
  await test('the sync label names the Chicago confirmation and does not stay Synced after an error or a timeout',async()=>{
   const harness=seededCrm();
-  harness.context.crmSwCache='eric-hepple-crm-v299';
-  harness.context.crmAppVersion='238';
+  harness.context.crmSwCache='eric-hepple-crm-v300';
+  harness.context.crmAppVersion='239';
   await harness.context.connectCloud({email:'erichepple7@gmail.com',uid:'owner'});
   await untilSettled(harness);
   const confirmed=harness.context.crmSyncStatus();
@@ -453,8 +453,8 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   const utc=new Date(confirmed.lastConfirmedServerAt).toLocaleTimeString('en-US',{timeZone:'UTC',hour:'numeric',minute:'2-digit'}).replace(/\u202f|\u00a0/g,' ').replace(/\s+/g,' ').trim();
   assert.strictEqual(harness.button.textContent,`✓ Synced ${chicago}`);
   assert.notStrictEqual(chicago,utc);
-  assert.match(confirmed.build,/eric-hepple-crm-v299/);
-  assert.match(confirmed.build,/app\.js\?v=238/);
+  assert.match(confirmed.build,/eric-hepple-crm-v300/);
+  assert.match(confirmed.build,/app\.js\?v=239/);
   assert.match(confirmed.build,new RegExp(`Last successful pull ${chicago.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}`));
   assert.match(fs.readFileSync('./cloud-sync.js','utf8'),/syncBuildSummary\(\)/);
   harness.drop();
