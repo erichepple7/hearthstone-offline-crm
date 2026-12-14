@@ -4,9 +4,9 @@ const CRM_OWNER_EMAIL='erichepple7@gmail.com';
 const CLOUD_DIRTY_KEY='crm_cloud_pending_changes',LEGACY_IMPORT_KEY='crm_legacy_folded_v1',V2_IMPORT_KEY='crm_main_v2_folded_v1',PUBLIC_PUBLISH_KEY='crm_public_publish_v2',USAGE_KEY='crm_firestore_usage_day';
 let cloudUser=null,cloudDocument=null,legacyDocument=null,v2Document=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false,publicPublishPending=false,syncEpoch=0,lastServerSnapshotAt=0;
 let syncBlockedUntil=0,syncBlockKind='',syncBlockLabel='',syncRetryTimer=null,pauseAttempts={quota:0,rejected:0,transient:0,loop:0},lastPushedHash='',lastSeenManifest='',lastManualAttemptAt=0,remoteChunkBodies=new Map(),remoteHashes={},contentWriteLog=[];
-let listenFailures=0,listenRetryTimer=null,listenHealthyTimer=null,manifestPollTimer=null,usingManifestPoll=false,manifestAgrees=false,idleReadLog=[],lastManifestReadAt=0;
+let listenFailures=0,listenRetryTimer=null,listenHealthyTimer=null,manifestPollTimer=null,usingManifestPoll=false,manifestAgrees=false,idleReadLog=[],lastManifestReadAt=0,lastConfirmedServerAt=0,lastSuccessfulPullAt=0,cloudReturnRefreshAt=0;
 const MANIFEST_READ_GAP=30000,HASH_VERSION=2;
-const MANIFEST_POLL_MS=120000;
+const MANIFEST_POLL_MS=120000,SERVER_CONTACT_STALE_MS=60000;
 let firestoreUsage={day:'',reads:0,writes:0,deletes:0,session:{reads:0,writes:0,deletes:0}};
 function publicListingInfoUrl(listingId,address){const url=new URL('https://erichepple7.github.io/hearthstone-offline-crm/open-house.html');url.searchParams.set('listing',String(listingId||''));url.searchParams.set('address',address||'Property');url.searchParams.set('preview','1');return url.href}
 
@@ -30,11 +30,15 @@ function enterPause(policy){cloudSyncQueued=false;syncBlockedUntil=Date.now()+po
 function pauseForCloudError(error){const first=crmSyncLogic.cloudErrorPolicy(error,1);pauseAttempts[first.kind]=(pauseAttempts[first.kind]||0)+1;enterPause(crmSyncLogic.cloudErrorPolicy(error,pauseAttempts[first.kind]));console.error('[crm-sync]',error)}
 function listenIsFlaky(error){const code=String(error?.code||'').toLowerCase(),message=String(error?.message||'');return ['unavailable','cancelled','aborted','deadline-exceeded','internal'].includes(code)||/network|proxy|ping|transport|failed to fetch|quic|http2/i.test(message)}
 function cloudManifestCanonical(){if(lastPushedHash)return lastPushedHash;if(lastSeenManifest)return lastSeenManifest;if(Object.keys(remoteHashes).length)return crmSyncLogic.canonicalSerialize(remoteHashes);return ''}
-function showAgreedSync(){if(localStorage.getItem(CLOUD_DIRTY_KEY)||!manifestAgrees)return false;showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return true}
-function rememberAgreement(){if(localStorage.getItem(CLOUD_DIRTY_KEY))return false;manifestAgrees=true;showSyncState(navigator.onLine?'✓ Synced':'Offline — saved','synced');return true}
-function showSavedHere(){if(showAgreedSync())return;showSyncState('Saved on this device','synced')}
+function chicagoClock(ms){const text=new Date(ms).toLocaleTimeString('en-US',{timeZone:'America/Chicago',hour:'numeric',minute:'2-digit'});return String(text).replace(/\u202f|\u00a0/g,' ').replace(/\s+/g,' ').trim()}
+function noteConfirmedServerContact(kind='read'){lastConfirmedServerAt=Date.now();if(kind!=='write')lastSuccessfulPullAt=lastConfirmedServerAt}
+function syncedLabel(){return `✓ Synced ${chicagoClock(lastConfirmedServerAt)}`}
+function syncBuildSummary(){const cache=window.crmSwCache||'',app=window.crmAppVersion?`app.js?v=${window.crmAppVersion}`:'',version=[cache,app].filter(Boolean).join(' · ')||'unknown',pull=lastSuccessfulPullAt?chicagoClock(lastSuccessfulPullAt):'never';return `Version ${version} · Last successful pull ${pull}`}
+function showAgreedSync(){if(localStorage.getItem(CLOUD_DIRTY_KEY)||!manifestAgrees||!lastConfirmedServerAt)return false;showSyncState(navigator.onLine?syncedLabel():'Offline — saved','synced');return true}
+function rememberAgreement(kind){if(localStorage.getItem(CLOUD_DIRTY_KEY))return false;manifestAgrees=true;if(kind)noteConfirmedServerContact(kind);if(!lastConfirmedServerAt)return false;showSyncState(navigator.onLine?syncedLabel():'Offline — saved','synced');return true}
+function showSyncFailure(retrying){showSyncState(retrying||!lastConfirmedServerAt?'Sync failed, retrying':`Not synced since ${chicagoClock(lastConfirmedServerAt)}`,'error')}
 function noteListenSuccess(){clearTimeout(listenHealthyTimer);listenHealthyTimer=setTimeout(()=>{listenFailures=0},MANIFEST_POLL_MS)}
-function startManifestPoll(){if(syncBlocked())return;usingManifestPoll=true;cloudUnsubscribe?.();cloudUnsubscribe=null;clearTimeout(listenRetryTimer);listenRetryTimer=null;logSync('listener',{action:'poll',target:'manifest-v3',everyMs:MANIFEST_POLL_MS});showAgreedSync();if(manifestPollTimer)return;manifestPollTimer=setInterval(()=>{pollManifest().catch(error=>console.error(error))},MANIFEST_POLL_MS)}
+function startManifestPoll(){if(syncBlocked())return;usingManifestPoll=true;cloudUnsubscribe?.();cloudUnsubscribe=null;clearTimeout(listenRetryTimer);listenRetryTimer=null;logSync('listener',{action:'poll',target:'manifest-v3',everyMs:MANIFEST_POLL_MS});if(manifestPollTimer)return;manifestPollTimer=setInterval(()=>{pollManifest().catch(error=>console.error(error))},MANIFEST_POLL_MS)}
 function noteListenFailure(){if(syncBlocked()||usingManifestPoll)return;listenFailures++;clearTimeout(listenRetryTimer);if(listenFailures>=3){startManifestPoll();return}listenRetryTimer=setTimeout(()=>{if(!syncBlocked()&&!usingManifestPoll)resumeListeners()},crmSyncLogic.listenRetryDelay(listenFailures))}
 async function pollManifest(){
  if(syncBlocked()||!cloudDocument||!navigator.onLine||cloudSyncRunning)return;
@@ -42,17 +46,18 @@ async function pollManifest(){
   const snap=await cloudDocument.get();
   traceRead(cloudDocument.path||'manifest-v3','manifest poll');
   noteUse('reads',1);
+  noteConfirmedServerContact('read');
   if(syncBlocked())return;
   if(!snap.exists){showAgreedSync();return}
   const hashes=snap.data()?.chunks||{},canonical=crmSyncLogic.canonicalSerialize(hashes),known=cloudManifestCanonical();
-  if(canonical&&known&&canonical===known){lastSeenManifest=canonical;if(localStorage.getItem(CLOUD_DIRTY_KEY)){await syncFromServer('poll');return}rememberAgreement();return}
+  if(canonical&&known&&canonical===known){lastSeenManifest=canonical;if(localStorage.getItem(CLOUD_DIRTY_KEY)){await syncFromServer('poll');return}rememberAgreement('read');return}
   idleReadLog=[];
   lastSeenManifest=canonical;
   manifestAgrees=false;
   await syncFromServer('poll');
- }catch(error){console.error(error);if(listenIsFlaky(error)){showAgreedSync()||showSavedHere();return}pauseForCloudError(error)}
+ }catch(error){console.error(error);if(listenIsFlaky(error)){showSyncFailure(false);return}pauseForCloudError(error)}
 }
-function onRemoteError(error){console.error(error);logSync('listener',{action:'error',message:String(error?.code||error?.message||error)});if(!listenIsFlaky(error)){pauseForCloudError(error);return}cloudUnsubscribe?.();cloudUnsubscribe=null;if(syncBlocked())return;showAgreedSync();noteListenFailure()}
+function onRemoteError(error){console.error(error);logSync('listener',{action:'error',message:String(error?.code||error?.message||error)});if(!listenIsFlaky(error)){pauseForCloudError(error);return}cloudUnsubscribe?.();cloudUnsubscribe=null;if(syncBlocked())return;showSyncFailure(true);noteListenFailure()}
 function noteContentWrite(hash){const step=crmSyncLogic.repeatedContentWrites(contentWriteLog,hash,Date.now());contentWriteLog=step.entries;if(!step.tripped)return false;enterPause({kind:'loop',retryMs:5*60*1000,label:'Sync paused — saved here',stopListeners:true});console.error('[crm-sync] Paused because the same cloud save was written repeatedly.');return true}
 window.crmNoteFirestoreUse=noteUse;
 window.crmSyncBlocked=syncBlocked;
@@ -79,8 +84,8 @@ function syncMachineState(){const label=document.querySelector('#cloudSyncBtn')?
 function logSync(type,detail){if(type==='hashes'&&detail&&Array.isArray(detail.parts))detail={...detail,matches:detail.parts.every(row=>row&&row.same===true)};syncEvents.push({t:new Date().toISOString(),state:syncMachineState(),type,detail:detail||{}});if(syncEvents.length>100)syncEvents.shift();if(debugOpen)renderSyncDebug()}
 function traceRead(path,why,extra){logSync('read',{path:path||'',why:why||'',fromCache:!!extra?.fromCache,hasPendingWrites:!!extra?.hasPendingWrites,counted:extra?.counted!==false})}
 function syncLogText(){return syncEvents.map(entry=>`${entry.t}  ${entry.state}  ${entry.type}  ${typeof entry.detail==='string'?entry.detail:JSON.stringify(entry.detail)}`).join('\n')}
-function renderSyncDebug(){if(!document.body||typeof document.body.appendChild!=='function')return;let panel=document.getElementById('syncDebugPanel');if(!debugOpen){panel?.remove();return}if(!panel){panel=document.createElement('section');panel.id='syncDebugPanel';panel.setAttribute('role','dialog');panel.setAttribute('aria-label','Sync diagnostic');panel.style.cssText='position:fixed;z-index:80;right:12px;bottom:12px;width:min(560px,calc(100vw - 24px));max-height:min(70vh,640px);overflow:auto;background:#fffdf9;color:#1c1915;border:1px solid #d9d0c5;border-radius:12px;padding:12px;box-shadow:0 12px 40px rgba(0,0,0,.18);font:12px/1.45 ui-monospace,SFMono-Regular,monospace';document.body.appendChild(panel)}const hashes=[...syncEvents].reverse().find(entry=>entry.type==='hashes');const differ=(hashes?.detail?.parts||[]).filter(row=>!row.same);panel.textContent='';const title=document.createElement('strong');title.textContent=`Sync diagnostic · ${syncMachineState()} · ${usageSentence()}`;panel.appendChild(title);const differLine=document.createElement('div');differLine.style.margin='8px 0';differLine.textContent=differ.length?`Parts that differ: ${differ.map(row=>`${row.id} local ${row.local||'—'} / cloud ${row.cloud||'—'}`).join('; ')}`:(hashes?'Manifest hashes match this device.':'No manifest comparison yet.');panel.appendChild(differLine);const actions=document.createElement('div');actions.style.margin='0 0 8px';const copyButton=document.createElement('button');copyButton.type='button';copyButton.textContent='Copy log';copyButton.style.marginRight='8px';const syncNow=document.createElement('button');syncNow.type='button';syncNow.textContent='Sync now';syncNow.style.marginRight='8px';syncNow.onclick=()=>syncFromServer('manual');const closeButton=document.createElement('button');closeButton.type='button';closeButton.textContent='Close';closeButton.onclick=()=>{debugOpen=false;renderSyncDebug()};actions.append(copyButton,syncNow,closeButton);panel.appendChild(actions);const box=document.createElement('textarea');box.readOnly=true;box.value=syncLogText()||'No sync events yet.';box.style.cssText='width:100%;height:280px;font:inherit;white-space:pre';copyButton.onclick=()=>{box.value=syncLogText()||'No sync events yet.';box.focus();box.select()};panel.appendChild(box);box.value=syncLogText()||'No sync events yet.'}
-function showSyncState(label,kind=''){const button=syncButton();if(!button)return;if(button.textContent!==label)logSync('state',{label,kind:kind||'',blocked:syncBlockKind||''});button.textContent=label;button.dataset.state=kind;button.disabled=false;button.title=statusTitle();button.dataset.reads=String(firestoreUsage.session.reads);button.dataset.writes=String(firestoreUsage.session.writes);button.dataset.todayReads=String(firestoreUsage.reads);button.dataset.todayWrites=String(firestoreUsage.writes);if(cloudUser)button.onclick=()=>{debugOpen=!debugOpen;renderSyncDebug()}}
+function renderSyncDebug(){if(!document.body||typeof document.body.appendChild!=='function')return;let panel=document.getElementById('syncDebugPanel');if(!debugOpen){panel?.remove();return}if(!panel){panel=document.createElement('section');panel.id='syncDebugPanel';panel.setAttribute('role','dialog');panel.setAttribute('aria-label','Sync diagnostic');panel.style.cssText='position:fixed;z-index:80;right:12px;bottom:12px;width:min(560px,calc(100vw - 24px));max-height:min(70vh,640px);overflow:auto;background:#fffdf9;color:#1c1915;border:1px solid #d9d0c5;border-radius:12px;padding:12px;box-shadow:0 12px 40px rgba(0,0,0,.18);font:12px/1.45 ui-monospace,SFMono-Regular,monospace';document.body.appendChild(panel)}const hashes=[...syncEvents].reverse().find(entry=>entry.type==='hashes');const differ=(hashes?.detail?.parts||[]).filter(row=>!row.same);panel.textContent='';const title=document.createElement('strong');title.textContent=`Sync diagnostic · ${syncMachineState()} · ${usageSentence()}`;panel.appendChild(title);const versionLine=document.createElement('div');versionLine.style.margin='8px 0';versionLine.textContent=syncBuildSummary();panel.appendChild(versionLine);const differLine=document.createElement('div');differLine.style.margin='8px 0';differLine.textContent=differ.length?`Parts that differ: ${differ.map(row=>`${row.id} local ${row.local||'—'} / cloud ${row.cloud||'—'}`).join('; ')}`:(hashes?'Manifest hashes match this device.':'No manifest comparison yet.');panel.appendChild(differLine);const actions=document.createElement('div');actions.style.margin='0 0 8px';const copyButton=document.createElement('button');copyButton.type='button';copyButton.textContent='Copy log';copyButton.style.marginRight='8px';const syncNow=document.createElement('button');syncNow.type='button';syncNow.textContent='Sync now';syncNow.style.marginRight='8px';syncNow.onclick=()=>syncFromServer('manual');const closeButton=document.createElement('button');closeButton.type='button';closeButton.textContent='Close';closeButton.onclick=()=>{debugOpen=false;renderSyncDebug()};actions.append(copyButton,syncNow,closeButton);panel.appendChild(actions);const box=document.createElement('textarea');box.readOnly=true;box.value=syncLogText()||'No sync events yet.';box.style.cssText='width:100%;height:280px;font:inherit;white-space:pre';copyButton.onclick=()=>{box.value=syncLogText()||'No sync events yet.';box.focus();box.select()};panel.appendChild(box);box.value=syncLogText()||'No sync events yet.'}
+function showSyncState(label,kind=''){const button=syncButton();if(!button)return;if(button.textContent!==label)logSync('state',{label,kind:kind||'',blocked:syncBlockKind||''});button.textContent=label;button.dataset.state=kind;button.disabled=false;button.title=statusTitle();button.dataset.reads=String(firestoreUsage.session.reads);button.dataset.writes=String(firestoreUsage.session.writes);button.dataset.todayReads=String(firestoreUsage.reads);button.dataset.todayWrites=String(firestoreUsage.writes);button.dataset.lastPull=lastSuccessfulPullAt?chicagoClock(lastSuccessfulPullAt):'';button.dataset.build=syncBuildSummary();if(cloudUser)button.onclick=()=>{debugOpen=!debugOpen;renderSyncDebug()}}
 function showPausedState(){showSyncState(syncBlockLabel||'Sync paused — saved here','error')}
 async function signInForSync(){showSyncState('Signing in…','busy');const provider=new firebase.auth.GoogleAuthProvider();provider.setCustomParameters({login_hint:CRM_OWNER_EMAIL,prompt:'select_account'});try{await firebase.auth().signInWithPopup(provider)}catch(error){console.error(error);showSyncState('Try sign in again','error');alert('Google sign-in did not finish. Close any open Google sign-in window, then tap “Try sign in again.”')}}
 function installSignInButton(){const button=syncButton();if(!button)return;button.disabled=false;button.textContent='Sign in to sync';button.dataset.state='signed-out';button.onclick=signInForSync}
@@ -118,6 +123,7 @@ async function receiveCloud(snapshot){
  if(!cloudDocument||!snapshot)return;
  if(snapshot.metadata?.fromCache||snapshot.metadata?.hasPendingWrites)return;
  lastServerSnapshotAt=Date.now();
+ noteConfirmedServerContact('read');
  noteListenSuccess();
  const fromCache=!!snapshot.metadata?.fromCache,hasPendingWrites=!!snapshot.metadata?.hasPendingWrites;
  logSync('snapshot',{path:'manifest-v3',exists:!!snapshot.exists,fromCache,hasPendingWrites,counted:!fromCache&&!hasPendingWrites});
@@ -129,7 +135,7 @@ async function receiveCloud(snapshot){
   noteUse('reads',1);
   if(syncBlocked())return;
   const hashes=snapshot.data()?.chunks||{},incomingCanonical=crmSyncLogic.canonicalSerialize(hashes);
-  if(incomingCanonical&&(incomingCanonical===lastPushedHash||incomingCanonical===lastSeenManifest||incomingCanonical===crmSyncLogic.canonicalSerialize(remoteHashes))){if(!localStorage.getItem(CLOUD_DIRTY_KEY))rememberAgreement();return}
+  if(incomingCanonical&&(incomingCanonical===lastPushedHash||incomingCanonical===lastSeenManifest||incomingCanonical===crmSyncLogic.canonicalSerialize(remoteHashes))){if(!localStorage.getItem(CLOUD_DIRTY_KEY))rememberAgreement('read');return}
   if(lastSeenManifest&&incomingCanonical!==lastSeenManifest)idleReadLog=[];
   if(cloudSyncRunning)return
   await ensureChunks(hashes);
@@ -141,9 +147,9 @@ async function receiveCloud(snapshot){
    return crmSyncLogic.needsCloudWrite(reconciled,incoming);
   });
   if(changed){manifestAgrees=false;showSyncState('Syncing…','busy');setTimeout(()=>syncFromServer('snapshot'),0)}
-  else{localStorage.removeItem(CLOUD_DIRTY_KEY);rememberAgreement()}
+  else{localStorage.removeItem(CLOUD_DIRTY_KEY);rememberAgreement('read')}
   await refreshCloudUi();
- }catch(error){console.error(error);if(listenIsFlaky(error)){showSavedHere();if(!syncBlocked())noteListenFailure();return}pauseForCloudError(error)}
+ }catch(error){console.error(error);if(listenIsFlaky(error)){showSyncFailure(true);if(!syncBlocked())noteListenFailure();return}pauseForCloudError(error)}
 }
 async function runSyncBody(epoch){
  const pendingAtStart=localStorage.getItem(CLOUD_DIRTY_KEY);
@@ -165,6 +171,7 @@ async function runSyncBody(epoch){
  if(!syncStillCurrent(epoch))return false;
  const manifestSnap=await cloudDocument.get();
  lastManifestReadAt=Date.now();
+ noteConfirmedServerContact('read');
  traceRead(cloudDocument.path||'manifest-v3','manifest');
  noteUse('reads',1);
  if(syncBlocked()){cloudSyncQueued=false;return false}
@@ -176,7 +183,7 @@ async function runSyncBody(epoch){
  logSync('hashes',hashDiff);
  const localPieces=crmSyncLogic.splitCloudState(cloudSafe(localState));
  rememberLocalPieces(freshHashes,localPieces);
- if(hashDiff.matches){lastPushedHash=seenCanonical;remoteHashes={...freshHashes};localStorage.removeItem(CLOUD_DIRTY_KEY);rememberAgreement();return true}
+ if(hashDiff.matches){lastPushedHash=seenCanonical;remoteHashes={...freshHashes};localStorage.removeItem(CLOUD_DIRTY_KEY);rememberAgreement('read');return true}
  const absent=await ensureChunks(freshHashes);
  if(!syncStillCurrent(epoch))return false;
  const reconciled=merge(copy(localState),crmSyncLogic.assembleCloudState(chunkRecords()));
@@ -204,7 +211,7 @@ async function runSyncBody(epoch){
   rememberPieces(pieces,ourHashes);
   localStorage.removeItem(CLOUD_DIRTY_KEY);
   logSync('hashes',{upgraded:true,...upgradedReport});
-  rememberAgreement();
+  rememberAgreement('write');
   return true;
  }
  if(!wroteCloud)lastPushedHash=crmSyncLogic.canonicalSerialize(freshHashes&&remoteContent===contentHash?freshHashes:ourHashes);
@@ -274,7 +281,7 @@ async function runSyncBody(epoch){
  logSync('hashes',{wrote:wroteCloud,...settledReport});
  if(!settledReport.matches){manifestAgrees=false;if(!localStorage.getItem(CLOUD_DIRTY_KEY))localStorage.setItem(CLOUD_DIRTY_KEY,new Date().toISOString());cloudSyncQueued=true}
  else cloudSyncQueued=Boolean(outcome.followUp&&localStorage.getItem(CLOUD_DIRTY_KEY));
- if(!cloudSyncQueued){localStorage.removeItem(CLOUD_DIRTY_KEY);pauseAttempts={quota:0,rejected:0,transient:0,loop:0};lastPushedHash=crmSyncLogic.canonicalSerialize(settledHashes);remoteHashes={...settledHashes};rememberAgreement();console.info(`[crm-sync] ${usageSentence()}`)}
+ if(!cloudSyncQueued){localStorage.removeItem(CLOUD_DIRTY_KEY);pauseAttempts={quota:0,rejected:0,transient:0,loop:0};lastPushedHash=crmSyncLogic.canonicalSerialize(settledHashes);remoteHashes={...settledHashes};rememberAgreement(wroteCloud?'write':'read');console.info(`[crm-sync] ${usageSentence()}`)}
  if(!syncBlocked()&&(wroteCloud||publicPublishPending||!localStorage.getItem(PUBLIC_PUBLISH_KEY)))await publishPublicListings(outcome.merged);
  await refreshCloudUi();
  return true;
@@ -293,7 +300,7 @@ async function syncFromServer(source){
  if(cloudSyncRunning){if(localStorage.getItem(CLOUD_DIRTY_KEY))cloudSyncQueued=true;return false}
  const epoch=++syncEpoch;
  cloudSyncRunning=true;showSyncState('Checking cloud…','busy');
- const timer=setTimeout(()=>{if(!syncStillCurrent(epoch))return;syncEpoch++;cloudSyncRunning=false;cloudSyncQueued=false;console.error('[crm-sync] Sync is taking too long. Your changes are saved on this device.');showSavedHere();if(!syncBlocked())noteListenFailure()},45000);
+ const timer=setTimeout(()=>{if(!syncStillCurrent(epoch))return;syncEpoch++;cloudSyncRunning=false;cloudSyncQueued=false;console.error('[crm-sync] Sync is taking too long. Your changes are saved on this device.');showSyncFailure(true);if(!syncBlocked())noteListenFailure()},45000);
  try{
   const synced=await runSyncBody(epoch);
   if(!syncStillCurrent(epoch))return false;
@@ -304,7 +311,7 @@ async function syncFromServer(source){
   clearTimeout(timer);
   console.error(error);
   cloudSyncQueued=false;
-  if(listenIsFlaky(error)){showSavedHere();if(!syncBlocked())noteListenFailure();return false}
+  if(listenIsFlaky(error)){showSyncFailure(true);if(!syncBlocked())noteListenFailure();return false}
   pauseForCloudError(error);
   return false;
  }finally{
@@ -322,7 +329,11 @@ clearTimeout(cloudWriteTimer);while(cloudSyncRunning)await new Promise(resolve=>
 await document.ref.update({imported:true,imported_at:firebase.firestore.FieldValue.serverTimestamp(),imported_by:cloudUser.uid,contact_id:contact.id});noteUse('writes',1,'open house import');if(typeof refreshNotifications==='function')await refreshNotifications();if(typeof toast==='function')toast(`New open-house lead: ${lead.first_name} ${lead.last_name}`)}}catch(error){console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota'||policy.kind==='rejected')pauseForCloudError(error);else if(!syncBlocked())showSyncState('Lead import error','error')}finally{openHouseImportRunning=false}}
 function watchOpenHouseSubmissions(){openHouseUnsubscribe?.();openHouseUnsubscribe=firebase.firestore().collection('open_house_submissions').where('imported','==',false).onSnapshot(snapshot=>{noteQuery(snapshot);importOpenHouseSubmissions(snapshot)},onRemoteError)}
 function wireSyncButton(){const button=syncButton();if(!button||!cloudUser)return;button.disabled=false;button.onclick=()=>syncFromServer('manual');if(!button.title)button.title='Check for updates from your other devices'}
-function requestCloudRefresh(){if(!cloudUser||!navigator.onLine||syncBlocked())return;if(usingManifestPoll){pollManifest().catch(error=>console.error(error));return}if(!cloudUnsubscribe){resumeListeners();if(localStorage.getItem(CLOUD_DIRTY_KEY))syncFromServer('refresh');return}if(localStorage.getItem(CLOUD_DIRTY_KEY))syncFromServer('refresh')}
+function serverContactIsStale(){return !lastConfirmedServerAt||Date.now()-lastConfirmedServerAt>SERVER_CONTACT_STALE_MS}
+function detachCloudListener(){if(cloudUnsubscribe||openHouseUnsubscribe)logSync('listener',{action:'detach',target:'manifest-v3',reason:'return'});cloudUnsubscribe?.();cloudUnsubscribe=null;openHouseUnsubscribe?.();openHouseUnsubscribe=null;window.crmWebsiteIntake?.stop?.()}
+function reattachCloudListener(){detachCloudListener();resumeListeners()}
+function refreshCloudAfterReturn(){if(!serverContactIsStale()||cloudSyncRunning)return false;if(cloudReturnRefreshAt&&Date.now()-cloudReturnRefreshAt<SERVER_CONTACT_STALE_MS)return false;cloudReturnRefreshAt=Date.now();if(usingManifestPoll)stopManifestPoll();reattachCloudListener();pollManifest().catch(error=>console.error(error));return true}
+function requestCloudRefresh(reason){if(!cloudUser||!navigator.onLine||syncBlocked())return;const returning=reason==='visible'||reason==='pageshow'||reason==='focus';if(returning&&refreshCloudAfterReturn())return;if(usingManifestPoll){pollManifest().catch(error=>console.error(error));return}if(!cloudUnsubscribe){resumeListeners();if(localStorage.getItem(CLOUD_DIRTY_KEY))syncFromServer('refresh');return}if(localStorage.getItem(CLOUD_DIRTY_KEY))syncFromServer('refresh')}
 async function connectCloud(user){if(user.email?.toLowerCase()!==CRM_OWNER_EMAIL){await firebase.auth().signOut();alert('This CRM is restricted to the owner’s Google account.');return}const sameSession=cloudUser?.uid===user.uid&&(cloudUnsubscribe||usingManifestPoll);cloudUser=user;v2Document=firebase.firestore().doc(`users/${user.uid}/crm/main-v2`);legacyDocument=firebase.firestore().doc(`users/${user.uid}/crm/main`);cloudDocument=firebase.firestore().doc(`users/${user.uid}/crm/manifest-v3`);wireSyncButton();if(syncBlocked()){showPausedState();return}if(sameSession)return;showSyncState('Connecting…','busy');const current=await read();createDailyBackup(current).catch(error=>{console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota')pauseForCloudError(error)});syncPendingDocumentFiles();await syncFromServer('connect');wireSyncButton()}
 // Offline records stay in IndexedDB. Firestore multi-tab persistence was crashing the client after a rejected write.
 // Long polling does not depend on an HTTP/2 stream. Auto-detect still chooses streaming when the browser claims to support it, and this network's proxy then drops that stream.
@@ -331,7 +342,9 @@ document.addEventListener('crm:local-write',()=>{if(applyingCloud)return;manifes
 document.addEventListener('crm:document-delete',event=>deleteCloudFile(event.detail).catch(error=>{console.error(error);const policy=crmSyncLogic.cloudErrorPolicy(error,1);if(policy.kind==='quota'||policy.kind==='rejected')pauseForCloudError(error)}));
 window.addEventListener('online',()=>{if(!cloudUser||syncBlocked())return;showSyncState('Reconnecting…','busy');resumeListeners();syncFromServer('online')});
 window.addEventListener('offline',()=>{if(cloudUser)showSyncState('Offline — saved','synced')});
-window.addEventListener('pageshow',()=>requestCloudRefresh());
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')requestCloudRefresh()});
-cloudRefreshTimer=setInterval(requestCloudRefresh,600000);
+window.crmSyncStatus=()=>({label:document.querySelector('#cloudSyncBtn')?.textContent||'',lastConfirmedServerAt,lastSuccessfulPullAt,build:syncBuildSummary(),listenerAttached:Boolean(cloudUnsubscribe),manifestAgrees});
+window.addEventListener('pageshow',()=>requestCloudRefresh('pageshow'));
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')requestCloudRefresh('visible')});
+window.addEventListener('focus',()=>requestCloudRefresh('focus'));
+cloudRefreshTimer=setInterval(()=>requestCloudRefresh(),600000);
 window.addEventListener('DOMContentLoaded',initializeCloudSync);
