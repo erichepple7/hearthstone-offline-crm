@@ -1,12 +1,33 @@
+// Public listing metadata verified 2026-12-15; explicit CRM website fields take precedence.
+const websitePropertySeedData=[
+ {address:'33 Palm Ridge Rd, Miramar Beach, FL 32550',mls:'994511',current_price:1070000,bedrooms:5,bathrooms:4.5,square_feet:3454,hero_image_url:'https://ap.rdcpix.com/c4af7a059fe5f4a91881e6e222688e21l-m1907158771od-w640_h480.jpg',public_listing_url:'https://www.realtor.com/realestateandhomes-detail/33-Palm-Ridge-Rd_Miramar-Beach_FL_32550_M97607-03951'},
+ {address:'8867 Baypine Dr, Miramar Beach, FL 32550',mls:'1016247',current_price:1195000,bedrooms:3,bathrooms:3,square_feet:1990,hero_image_url:'https://ap.rdcpix.com/7b9bcefaec30d335d2d7f484378296ebl-m4109913503od-w640_h480.jpg',public_listing_url:'https://www.realtor.com/realestateandhomes-detail/8867-Baypine-Dr_Miramar-Beach_FL_32550_M50950-43322'}
+];
+function websiteAddressIdentity(value){
+ const aliases={road:'rd',drive:'dr',street:'st',avenue:'ave',boulevard:'blvd',lane:'ln',circle:'cir',court:'ct',place:'pl',north:'n',south:'s',east:'e',west:'w',florida:'fl'};
+ return String(value||'').toLowerCase().replace(/[^a-z0-9#]+/g,' ').trim().split(/\s+/).map(word=>aliases[word]||word).join(' ');
+}
+function websiteAddressMatches(a,b){
+ const left=websiteAddressIdentity(a),right=websiteAddressIdentity(b);
+ if(!left||!right)return false;
+ if(left===right)return true;
+ const street=value=>websiteAddressIdentity(String(value||'').split(',')[0]);
+ // Only accept missing city/state when a street is otherwise an exact match; retain unit numbers.
+ return street(a)===street(b)&&(!String(a).includes(',')||!String(b).includes(','));
+}
 function websitePublicationRecords(source){
  const listings=(source.tables.listings||[]).map(item=>({...item}));
  const pending=['pending','under contract','contingent','delayed'];
- const identity=value=>String(value||'').toLowerCase().replace(/[^a-z0-9]/g,'');
  for(const tx of source.tables.transactions||[]){
   if(tx.website_pending!==true||!pending.includes(String(tx.status||'').trim().toLowerCase())||!String(tx.property||'').trim())continue;
-  const linked=listings.find(item=>String(item.id)===String(tx.listing_id))||listings.find(item=>identity(item.address)===identity(tx.property));
-  const value={id:linked?.id||'transaction-'+tx.id,address:String(tx.property).trim(),status:'Pending',show_on_website:true,website_pending:true,hero_image_url:tx.website_photo_url||linked?.hero_image_url||'',mls:linked?.mls||''};
-  if(linked)Object.assign(linked,value);else if(!listings.some(item=>identity(item.address)===identity(value.address)))listings.push(value);
+  const linked=(tx.listing_id!=null?listings.find(item=>String(item.id)===String(tx.listing_id)):null)||listings.find(item=>websiteAddressMatches(item.address,tx.property));
+  const seed=websitePropertySeedData.find(item=>websiteAddressMatches(item.address,tx.property))||{};
+  const value={...seed,...(linked||{}),id:linked?.id||'transaction-'+tx.id,address:String(tx.property).trim(),status:'Pending',show_on_website:true,website_pending:true};
+  for(const key of ['mls','current_price','hero_image_url','bedrooms','bathrooms','square_feet','public_listing_url'])if(value[key]==null||value[key]==='')value[key]=seed[key]??'';
+  if(tx.website_mls)value.mls=String(tx.website_mls).trim();
+  if(Number(tx.website_list_price)>0)value.current_price=Number(tx.website_list_price);
+  if(tx.website_photo_url)value.hero_image_url=tx.website_photo_url;
+  if(linked)Object.assign(linked,value);else listings.push(value);
  }
  return listings;
 }
@@ -24,7 +45,7 @@ function publicListingInfoUrl(listingId,address){const url=new URL('https://eric
 
 function cloudSafe(source){return crmSyncLogic.cloudPayload(source)}
 function publicFileMeta(listingId,document){return {key:`${listingId}-${document.id}`,id:String(document.id),filename:document.filename||'Property file',mime_type:document.mime_type||'application/octet-stream',chunks:Number(document.cloud_chunks||0),updated_at:document._modified_at||document.cloud_synced_at||document.created_at||''}}
-function publicListingSafe(listing,source){const allowed=['id','address','mls','current_price','sold_price','bedrooms','bathrooms','square_feet','pool','area','subdivision','important_features','public_description','feature_highlights','hero_image_url','gallery_urls','virtual_tour_url','public_listing_url','flyer_url','public_documents','show_on_website','website_pending','status'],value=Object.fromEntries(allowed.map(key=>[key,listing[key]??(key.endsWith('_urls')||['feature_highlights','public_documents'].includes(key)?[]:'')])),documents=(source.tables.listing_documents||[]).filter(document=>Number(document.listing_id)===Number(listing.id)&&document.cloud_file_id&&Number(document.cloud_chunks||0)>0),photoDocuments=documents.filter(document=>document.category==='Photo'&&String(document.mime_type||'').startsWith('image/')),selectedIds=new Set((listing.slideshow_photo_ids||[]).map(String)),selectedPhotos=selectedIds.size?photoDocuments.filter(document=>selectedIds.has(String(document.id))):photoDocuments,flyer=[...documents].filter(document=>document.category==='Property Flyer').sort((a,b)=>String(b.created_at||'').localeCompare(String(a.created_at||'')))[0],sharedDocuments=documents.filter(document=>document.is_public===true&&!['Photo','Property Flyer'].includes(document.category));value.website_pending=listing.website_pending===true;if(value.website_pending){value.current_price='';value.sold_price='';}value.show_on_website=listing.show_on_website===true||(listing.show_on_website==null&&['1016158','1015011','1013307','1009558','1008504','1008744','980075'].includes(String(listing.mls||'')));value.public_photo_files=selectedPhotos.map(document=>publicFileMeta(listing.id,document));value.public_flyer_file=flyer?publicFileMeta(listing.id,flyer):null;value.public_document_files=sharedDocuments.map(document=>publicFileMeta(listing.id,document));return value}
+function publicListingSafe(listing,source){const allowed=['id','address','mls','current_price','sold_price','bedrooms','bathrooms','square_feet','pool','area','subdivision','important_features','public_description','feature_highlights','hero_image_url','gallery_urls','virtual_tour_url','public_listing_url','flyer_url','public_documents','show_on_website','website_pending','status'],value=Object.fromEntries(allowed.map(key=>[key,listing[key]??(key.endsWith('_urls')||['feature_highlights','public_documents'].includes(key)?[]:'')])),documents=(source.tables.listing_documents||[]).filter(document=>Number(document.listing_id)===Number(listing.id)&&document.cloud_file_id&&Number(document.cloud_chunks||0)>0),photoDocuments=documents.filter(document=>document.category==='Photo'&&String(document.mime_type||'').startsWith('image/')),selectedIds=new Set((listing.slideshow_photo_ids||[]).map(String)),selectedPhotos=selectedIds.size?photoDocuments.filter(document=>selectedIds.has(String(document.id))):photoDocuments,flyer=[...documents].filter(document=>document.category==='Property Flyer').sort((a,b)=>String(b.created_at||'').localeCompare(String(a.created_at||'')))[0],sharedDocuments=documents.filter(document=>document.is_public===true&&!['Photo','Property Flyer'].includes(document.category));value.website_pending=listing.website_pending===true;if(value.website_pending)value.sold_price='';value.show_on_website=listing.show_on_website===true||(listing.show_on_website==null&&['1016158','1015011','1013307','1009558','1008504','1008744','980075'].includes(String(listing.mls||'')));value.public_photo_files=selectedPhotos.map(document=>publicFileMeta(listing.id,document));value.public_flyer_file=flyer?publicFileMeta(listing.id,flyer):null;value.public_document_files=sharedDocuments.map(document=>publicFileMeta(listing.id,document));return value}
 function listingPublicFiles(value){return [...(value?.public_photo_files||[]),value?.public_flyer_file,...(value?.public_document_files||[])].filter(Boolean)}
 const publicFileRef=(key,index)=>firebase.firestore().doc(`public_listing_files/${key}-${index}`);
 function usageSentence(){const session=firestoreUsage.session||{reads:0,writes:0};return `Session ${session.reads} reads, ${session.writes} writes. Today ${firestoreUsage.reads||0} reads, ${firestoreUsage.writes||0} writes.`}
