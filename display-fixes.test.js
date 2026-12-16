@@ -121,18 +121,18 @@ test('task surfaces refresh when the tab is visible again and on a one-minute ti
 test('changed scripts use the next cache busters',()=>{
  const sw=fs.readFileSync('./sw.js','utf8');
  const html=fs.readFileSync('./index.html','utf8');
- assert.match(sw,/eric-hepple-crm-v303/);
- assert.match(sw,/app\.js\?v=242/);
- assert.match(html,/app\.js\?v=242/);
- assert.match(sw,/offline-store\.js\?v=100/);
- assert.match(html,/offline-store\.js\?v=100/);
- assert.match(sw,/styles\.css\?v=111/);
- assert.match(html,/styles\.css\?v=111/);
+ assert.match(sw,/eric-hepple-crm-v304/);
+ assert.match(sw,/app\.js\?v=243/);
+ assert.match(html,/app\.js\?v=243/);
+ assert.match(sw,/offline-store\.js\?v=101/);
+ assert.match(html,/offline-store\.js\?v=101/);
+ assert.match(sw,/styles\.css\?v=112/);
+ assert.match(html,/styles\.css\?v=112/);
  assert.match(sw,/cloud-sync\.js\?v=78/);
  assert.match(html,/cloud-sync\.js\?v=78/);
- assert.match(app,/sw\.js\?v=159/);
- assert.match(app,/crmSwCache='eric-hepple-crm-v303'/);
- assert.match(app,/crmAppVersion='242'/);
+ assert.match(app,/sw\.js\?v=160/);
+ assert.match(app,/crmSwCache='eric-hepple-crm-v304'/);
+ assert.match(app,/crmAppVersion='243'/);
 });
 
 function fakeDoc({modalHidden=true,active=null,fields=[]}={}){

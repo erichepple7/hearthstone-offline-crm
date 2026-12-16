@@ -138,7 +138,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
  await test('a same-address open transaction counts as the match, and a cancelled one does not',async()=>{
   const {context}=boot();
   const listing=await context.localApi('/listings',{method:'POST',body:JSON.stringify(baytowne)});
-  await context.localApi('/transactions',{method:'POST',body:JSON.stringify({property:'1801 Baytowne Ave N Miramar Beach',status:'Cancelled'})});
+  await context.localApi('/transactions',{method:'POST',body:JSON.stringify({property:'1801 Baytowne Ave N Miramar Beach',mls:'1016158',status:'Cancelled'})});
   const saved=await context.localApi(`/listings/${listing.id}`,{method:'PUT',body:JSON.stringify({status:'Pending'})});
   let transactions=await context.localApi('/transactions');
   assert.strictEqual(transactions.length,1);
@@ -148,7 +148,7 @@ async function test(name,fn){try{await fn();console.log('ok',name)}catch(error){
   assert.strictEqual(transactions.length,2);
   assert.ok(transactions.some(item=>item.status==='Under Contract'&&Number(item.listing_id)===Number(listing.id)));
   const other=await context.localApi('/listings',{method:'POST',body:JSON.stringify({...baytowne,address:'2 Harbor Lane',mls:'222'})});
-  await context.localApi('/transactions',{method:'POST',body:JSON.stringify({property:'2 Harbor Lane',status:'Contingent'})});
+  await context.localApi('/transactions',{method:'POST',body:JSON.stringify({property:'2 Harbor Lane',mls:'222',status:'Contingent'})});
   const pending=await context.localApi(`/listings/${other.id}`,{method:'PUT',body:JSON.stringify({status:'Pending'})});
   transactions=await context.localApi('/transactions');
   assert.strictEqual(transactions.filter(item=>listingAddress(item.property)==='2harborlane').length,1);
