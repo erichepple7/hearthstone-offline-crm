@@ -35,7 +35,7 @@ const firebaseConfig={apiKey:'AIzaSyDJja4KxdCJ-GZ7lE_krRMoX7dF5RGtSKw',authDomai
 window.crmFirebaseConfig=firebaseConfig;
 const CRM_OWNER_EMAIL='erichepple7@gmail.com';
 const CLOUD_DIRTY_KEY='crm_cloud_pending_changes',LEGACY_IMPORT_KEY='crm_legacy_folded_v1',V2_IMPORT_KEY='crm_main_v2_folded_v1',PUBLIC_PUBLISH_KEY='crm_public_publish_v2',USAGE_KEY='crm_firestore_usage_day';
-let cloudUser=null,cloudDocument=null,legacyDocument=null,v2Document=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false,publicPublishPending=false,syncEpoch=0,lastServerSnapshotAt=0;
+let cloudUser=null,cloudDocument=null,legacyDocument=null,v2Document=null,cloudUnsubscribe=null,openHouseUnsubscribe=null,cloudWriteTimer=null,cloudRefreshTimer=null,applyingCloud=false,cloudFileUploadRunning=false,cloudSyncRunning=false,cloudSyncQueued=false,openHouseImportRunning=false,publicListingPublishRunning=false,publicPublishPending=true,syncEpoch=0,lastServerSnapshotAt=0;
 let syncBlockedUntil=0,syncBlockKind='',syncBlockLabel='',syncRetryTimer=null,pauseAttempts={quota:0,rejected:0,transient:0,loop:0},lastPushedHash='',lastSeenManifest='',lastManualAttemptAt=0,remoteChunkBodies=new Map(),remoteHashes={},contentWriteLog=[];
 let listenFailures=0,listenRetryTimer=null,listenHealthyTimer=null,manifestPollTimer=null,usingManifestPoll=false,manifestAgrees=false,idleReadLog=[],lastManifestReadAt=0,lastConfirmedServerAt=0,lastSuccessfulPullAt=0,cloudReturnRefreshAt=0;
 const MANIFEST_READ_GAP=30000,HASH_VERSION=2;
